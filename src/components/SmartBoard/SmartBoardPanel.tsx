@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Undo2,
@@ -80,6 +80,7 @@ import { WebcamPiP } from './WebcamPiP';
 import { VoiceDictationBar } from './VoiceDictationBar';
 import { DocumentCameraView } from './DocumentCameraView';
 import { ImageCropModal } from './ImageCropModal';
+import { getToolCursor } from './toolCursors';
 import { exportBoardToPdf, importPdfAsPages } from '../../utils/pdfUtils';
 
 interface SmartBoardPanelProps {
@@ -1001,14 +1002,7 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
 
   const isShapeToolActive = ['line', 'arrow', 'rect', 'circle', 'triangle', 'axes'].includes(tool);
 
-  const cursorClass =
-    tool === 'hand'
-      ? 'cursor-grab active:cursor-grabbing'
-      : tool === 'select'
-      ? 'cursor-default'
-      : tool === 'text'
-      ? 'cursor-text'
-      : 'cursor-crosshair';
+  const toolCursor = useMemo(() => getToolCursor(tool, color), [tool, color]);
 
   return (
     <div
@@ -1039,7 +1033,8 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
         onDoubleClick={handleDoubleClick}
-        className={`relative z-10 w-full h-full block smartboard-canvas ${cursorClass}`}
+        style={{ cursor: toolCursor }}
+        className="relative z-10 w-full h-full block smartboard-canvas"
       />
 
       {/* Inline Text / Sticky Editor */}
