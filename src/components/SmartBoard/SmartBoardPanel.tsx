@@ -46,6 +46,7 @@ import {
   Circle as CircleIcon,
   Triangle,
   Axis3d,
+  Smartphone,
 } from 'lucide-react';
 import {
   BOARD_THEME_COLORS,
@@ -75,6 +76,7 @@ import {
 import { TeachingOverlays } from './TeachingOverlays';
 import { WebcamPiP } from './WebcamPiP';
 import { VoiceDictationBar } from './VoiceDictationBar';
+import { DocumentCameraView } from './DocumentCameraView';
 import { exportBoardToPdf, importPdfAsPages } from '../../utils/pdfUtils';
 
 interface SmartBoardPanelProps {
@@ -134,6 +136,10 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
 
   // Webcam PiP
   const [showWebcam, setShowWebcam] = useState(false);
+
+  // Document Camera (Iriun Webcam / DroidCam Notebook Visualizer)
+  const [showDocCam, setShowDocCam] = useState(false);
+  const [docCamMode, setDocCamMode] = useState<'floating' | 'fullboard'>('floating');
 
   // Bangla / English Voice-to-Text Dictation
   const [showVoiceDictation, setShowVoiceDictation] = useState(false);
@@ -340,7 +346,8 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
             currentPage.theme,
             currentPage.grid,
             viewport,
-            bgImg
+            bgImg,
+            showDocCam && docCamMode === 'fullboard'
           );
 
           // Draw elements in world space
@@ -372,7 +379,7 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
 
     rafId = requestAnimationFrame(render);
     return () => cancelAnimationFrame(rafId);
-  }, [currentPage, viewport, selectedId]);
+  }, [currentPage, viewport, selectedId, showDocCam, docCamMode]);
 
   // Coordinate helper: screen -> world
   const screenToWorld = (clientX: number, clientY: number): Point => {
@@ -964,7 +971,7 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
         onDoubleClick={handleDoubleClick}
-        className={`w-full h-full block smartboard-canvas ${cursorClass}`}
+        className={`relative z-10 w-full h-full block smartboard-canvas ${cursorClass}`}
       />
 
       {/* Inline Text / Sticky Editor */}
@@ -1154,6 +1161,19 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
             }`}
           >
             <Camera className="w-4 h-4" />
+          </button>
+
+          {/* Document Camera (Iriun Webcam / DroidCam Notebook Visualizer) */}
+          <button
+            onClick={() => setShowDocCam((d) => !d)}
+            title="Document Camera (Iriun Webcam / DroidCam খাতার ক্যামেরা)"
+            className={`p-2 rounded-xl transition cursor-pointer ${
+              showDocCam
+                ? 'bg-emerald-600 text-white'
+                : 'text-slate-300 hover:text-white hover:bg-slate-800'
+            }`}
+          >
+            <Smartphone className="w-4 h-4" />
           </button>
 
           <div className="hidden md:block h-5 w-px bg-slate-700 mx-0.5" />
@@ -1696,6 +1716,24 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
 
       {/* Teacher Webcam PiP */}
       {showWebcam && <WebcamPiP onClose={() => setShowWebcam(false)} />}
+
+      {/* Document Camera (Iriun Webcam / DroidCam Notebook Mode) */}
+      {showDocCam && (
+        <DocumentCameraView
+          mode={docCamMode}
+          onModeChange={setDocCamMode}
+          onCaptureToSlide={(dataUrl) => {
+            const img = new Image();
+            img.onload = () => {
+              imageCacheRef.current.set(dataUrl, img);
+              updateCurrentPage((p) => ({ ...p, backgroundImage: dataUrl }));
+              showToast('খাতার ছবি স্লাইডে সেভ হয়েছে!');
+            };
+            img.src = dataUrl;
+          }}
+          onClose={() => setShowDocCam(false)}
+        />
+      )}
 
       {/* Bangla / English Voice-to-Text Dictation Bar */}
       {showVoiceDictation && (

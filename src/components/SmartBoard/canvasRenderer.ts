@@ -33,12 +33,17 @@ export function drawBoardBackground(
   theme: BoardTheme,
   grid: GridPattern,
   viewport: Viewport,
-  bgImage?: HTMLImageElement | null
+  bgImage?: HTMLImageElement | null,
+  transparentBg = false
 ) {
   const cfg = BOARD_THEME_COLORS[theme];
   ctx.save();
-  ctx.fillStyle = cfg.bg;
-  ctx.fillRect(0, 0, width, height);
+  if (transparentBg) {
+    ctx.clearRect(0, 0, width, height);
+  } else {
+    ctx.fillStyle = cfg.bg;
+    ctx.fillRect(0, 0, width, height);
+  }
 
   // Apply viewport transform for grid and background image
   ctx.translate(viewport.x, viewport.y);
