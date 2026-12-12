@@ -269,6 +269,20 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
           e.preventDefault();
           deleteSelected();
         }
+      } else if (e.key === 'ArrowRight' || e.key === 'PageDown') {
+        e.preventDefault();
+        setPageIdx((i) => {
+          const next = Math.min(board.pages.length - 1, i + 1);
+          if (next !== i) setSelectedId(null);
+          return next;
+        });
+      } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+        e.preventDefault();
+        setPageIdx((i) => {
+          const prev = Math.max(0, i - 1);
+          if (prev !== i) setSelectedId(null);
+          return prev;
+        });
       } else if (e.key.toLowerCase() === 'v') setTool('select');
       else if (e.key.toLowerCase() === 'p') setTool('pen');
       else if (e.key.toLowerCase() === 'h') setTool('highlighter');
@@ -278,7 +292,7 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleUndo, handleRedo, selectedId, deleteSelected]);
+  }, [handleUndo, handleRedo, selectedId, deleteSelected, board.pages.length]);
 
   // Preload current page background image if any
   useEffect(() => {
@@ -1552,7 +1566,7 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
           onClick={() => setPageIdx((i) => Math.max(0, i - 1))}
           disabled={pageIdx === 0}
           className="p-1.5 rounded-xl text-slate-300 hover:text-white hover:bg-slate-800 disabled:opacity-30 cursor-pointer"
-          title="Previous Slide"
+          title="Previous Slide (← or PageUp)"
         >
           <ChevronLeft className="w-4 h-4" />
         </button>
@@ -1572,7 +1586,7 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
           onClick={() => setPageIdx((i) => Math.min(board.pages.length - 1, i + 1))}
           disabled={pageIdx === board.pages.length - 1}
           className="p-1.5 rounded-xl text-slate-300 hover:text-white hover:bg-slate-800 disabled:opacity-30 cursor-pointer"
-          title="Next Slide"
+          title="Next Slide (→ or PageDown)"
         >
           <ChevronRight className="w-4 h-4" />
         </button>
