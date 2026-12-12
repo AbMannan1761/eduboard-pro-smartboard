@@ -47,6 +47,7 @@ import {
   Triangle,
   Axis3d,
   Smartphone,
+  Crop,
 } from 'lucide-react';
 import {
   BOARD_THEME_COLORS,
@@ -70,6 +71,7 @@ import {
   drawBoardBackground,
   drawElement,
   drawLaserTrail,
+  getElementBounds,
   hitTestElement,
   renderPageToCanvas,
 } from './canvasRenderer';
@@ -77,6 +79,7 @@ import { TeachingOverlays } from './TeachingOverlays';
 import { WebcamPiP } from './WebcamPiP';
 import { VoiceDictationBar } from './VoiceDictationBar';
 import { DocumentCameraView } from './DocumentCameraView';
+import { ImageCropModal } from './ImageCropModal';
 import { exportBoardToPdf, importPdfAsPages } from '../../utils/pdfUtils';
 
 interface SmartBoardPanelProps {
@@ -145,6 +148,9 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
   const [showVoiceDictation, setShowVoiceDictation] = useState(false);
   const voiceCursorYRef = useRef<number>(110);
 
+  // Image Crop Modal target ID
+  const [croppingImageId, setCroppingImageId] = useState<string | null>(null);
+
   // Fullscreen state
   const [isFullscreen, setIsFullscreen] = useState(false);
 
@@ -187,6 +193,7 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
   const panStartRef = useRef<{ x: number; y: number; vx: number; vy: number } | null>(null);
   const dragElRef = useRef<{
     id: string;
+    mode: 'move' | 'nw' | 'ne' | 'sw' | 'se';
     startX: number;
     startY: number;
     origEl: BoardElement;
@@ -415,12 +422,42 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
 
     if (tool === 'select') {
       const ctx = canvasRef.current?.getContext('2d') || undefined;
+
+      // 1. Check if user grabbed one of the 4 corner resize handles of the currently selected element
+      if (selectedId) {
+        const selEl = currentPage.elements.find((el) => el.id === selectedId);
+        if (selEl && 'w' in selEl && 'h' in selEl) {
+          const b = getElementBounds(selEl, ctx);
+          const hitR = 16 / viewport.scale;
+          const handles: { mode: 'nw' | 'ne' | 'sw' | 'se'; hx: number; hy: number }[] = [
+            { mode: 'nw', hx: b.x - 6, hy: b.y - 6 },
+            { mode: 'ne', hx: b.x + b.w + 6, hy: b.y - 6 },
+            { mode: 'sw', hx: b.x - 6, hy: b.y + b.h + 6 },
+            { mode: 'se', hx: b.x + b.w + 6, hy: b.y + b.h + 6 },
+          ];
+          for (const h of handles) {
+            if (Math.hypot(pt.x - h.hx, pt.y - h.hy) <= hitR) {
+              dragElRef.current = {
+                id: selEl.id,
+                mode: h.mode,
+                startX: pt.x,
+                startY: pt.y,
+                origEl: JSON.parse(JSON.stringify(selEl)),
+              };
+              return;
+            }
+          }
+        }
+      }
+
+      // 2. Otherwise hit-test elements for select + move
       for (let i = currentPage.elements.length - 1; i >= 0; i--) {
         const el = currentPage.elements[i];
         if (hitTestElement(el, pt.x, pt.y, ctx)) {
           setSelectedId(el.id);
           dragElRef.current = {
             id: el.id,
+            mode: 'move',
             startX: pt.x,
             startY: pt.y,
             origEl: JSON.parse(JSON.stringify(el)),
@@ -518,24 +555,53 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
     const pt = screenToWorld(e.clientX, e.clientY);
 
     if (dragElRef.current) {
-      const { id, startX, startY, origEl } = dragElRef.current;
+      const { id, mode, startX, startY, origEl } = dragElRef.current;
       const dx = pt.x - startX;
       const dy = pt.y - startY;
 
-      let movedEl: BoardElement;
-      if ('points' in origEl) {
-        movedEl = {
-          ...origEl,
-          points: origEl.points.map((p) => ({ ...p, x: p.x + dx, y: p.y + dy })),
-        };
+      let updatedEl: BoardElement;
+      if (mode === 'move') {
+        if ('points' in origEl) {
+          updatedEl = {
+            ...origEl,
+            points: origEl.points.map((p) => ({ ...p, x: p.x + dx, y: p.y + dy })),
+          };
+        } else {
+          updatedEl = { ...origEl, x: origEl.x + dx, y: origEl.y + dy };
+        }
+      } else if ('w' in origEl && 'h' in origEl) {
+        const minSize = 36;
+        let nx = origEl.x;
+        let ny = origEl.y;
+        let nw = origEl.w;
+        let nh = origEl.h;
+
+        if (mode === 'se') {
+          nw = Math.max(minSize, origEl.w + dx);
+          nh = origEl.type === 'image' ? (nw * origEl.h) / origEl.w : Math.max(minSize, origEl.h + dy);
+        } else if (mode === 'sw') {
+          nw = Math.max(minSize, origEl.w - dx);
+          nx = origEl.x + (origEl.w - nw);
+          nh = origEl.type === 'image' ? (nw * origEl.h) / origEl.w : Math.max(minSize, origEl.h + dy);
+        } else if (mode === 'ne') {
+          nw = Math.max(minSize, origEl.w + dx);
+          nh = origEl.type === 'image' ? (nw * origEl.h) / origEl.w : Math.max(minSize, origEl.h - dy);
+          ny = origEl.y + (origEl.h - nh);
+        } else if (mode === 'nw') {
+          nw = Math.max(minSize, origEl.w - dx);
+          nx = origEl.x + (origEl.w - nw);
+          nh = origEl.type === 'image' ? (nw * origEl.h) / origEl.w : Math.max(minSize, origEl.h - dy);
+          ny = origEl.y + (origEl.h - nh);
+        }
+        updatedEl = { ...origEl, x: nx, y: ny, w: nw, h: nh };
       } else {
-        movedEl = { ...origEl, x: origEl.x + dx, y: origEl.y + dy };
+        updatedEl = origEl;
       }
 
       // Live update without flooding undo stack
       const nextPages = board.pages.map((p, idx) =>
         idx === pageIdx
-          ? { ...p, elements: p.elements.map((el) => (el.id === id ? movedEl : el)) }
+          ? { ...p, elements: p.elements.map((el) => (el.id === id ? updatedEl : el)) }
           : p
       );
       onUpdateBoard({ ...board, pages: nextPages });
@@ -699,12 +765,13 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
         const ratio = Math.min(1, maxW / img.naturalWidth);
         const w = img.naturalWidth * ratio;
         const h = img.naturalHeight * ratio;
+        const newImgId = generateId('img');
         updateCurrentPage((p) => ({
           ...p,
           elements: [
             ...p.elements,
             {
-              id: generateId('img'),
+              id: newImgId,
               type: 'image',
               x: 160,
               y: 120,
@@ -715,7 +782,8 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
           ],
         }));
         setTool('select');
-        showToast('Image added to board');
+        setSelectedId(newImgId);
+        showToast('ইমেজ যোগ হয়েছে — কোণা টেনে ছোট-বড় করুন বা Crop দিয়ে কাটুন!');
       };
       img.src = dataUrl;
     };
@@ -1263,6 +1331,94 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
         </div>
       </header>
 
+      {/* SELECTED ELEMENT FLOATING ACTION BAR (Resize / Crop / Duplicate / Delete) */}
+      {(() => {
+        const selEl = selectedId
+          ? currentPage.elements.find((el) => el.id === selectedId)
+          : null;
+        if (!selEl) return null;
+
+        const scaleSelected = (factor: number) => {
+          if (!('w' in selEl && 'h' in selEl)) return;
+          updateCurrentPage((p) => ({
+            ...p,
+            elements: p.elements.map((el) =>
+              el.id === selEl.id && 'w' in el && 'h' in el
+                ? {
+                    ...el,
+                    w: Math.max(40, el.w * factor),
+                    h: Math.max(40, el.h * factor),
+                  }
+                : el
+            ),
+          }));
+        };
+
+        const duplicateSelected = () => {
+          const copy: BoardElement = JSON.parse(JSON.stringify(selEl));
+          copy.id = generateId(copy.type);
+          if ('points' in copy) {
+            copy.points = copy.points.map((pt) => ({ ...pt, x: pt.x + 28, y: pt.y + 28 }));
+          } else {
+            copy.x += 28;
+            copy.y += 28;
+          }
+          updateCurrentPage((p) => ({ ...p, elements: [...p.elements, copy] }));
+          setSelectedId(copy.id);
+        };
+
+        return (
+          <div className="fixed bottom-20 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1.5 px-3 py-1.5 rounded-2xl bg-slate-900/95 border border-indigo-500/50 backdrop-blur-md shadow-2xl text-xs text-white">
+            {selEl.type === 'image' && (
+              <button
+                onClick={() => setCroppingImageId(selEl.id)}
+                className="px-2.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold flex items-center gap-1.5 cursor-pointer"
+                title="Crop Image (ইমেজ কাটুন)"
+              >
+                <Crop className="w-3.5 h-3.5" />
+                <span>Crop (কাটুন)</span>
+              </button>
+            )}
+
+            {'w' in selEl && 'h' in selEl && (
+              <div className="flex items-center gap-0.5 bg-slate-800 rounded-xl px-1 py-0.5">
+                <button
+                  onClick={() => scaleSelected(0.85)}
+                  className="p-1 text-slate-200 hover:text-white cursor-pointer"
+                  title="ছোট করুন (Shrink)"
+                >
+                  <ZoomOut className="w-3.5 h-3.5" />
+                </button>
+                <span className="px-1 text-[11px] text-slate-400">Size</span>
+                <button
+                  onClick={() => scaleSelected(1.18)}
+                  className="p-1 text-slate-200 hover:text-white cursor-pointer"
+                  title="বড় করুন (Grow)"
+                >
+                  <ZoomIn className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            <button
+              onClick={duplicateSelected}
+              className="p-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+              title="Duplicate"
+            >
+              <Copy className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              onClick={deleteSelected}
+              className="p-1.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/35 text-rose-300 cursor-pointer"
+              title="Delete (Del)"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        );
+      })()}
+
       {/* BOTTOM FLOATING SMARTBOARD DOCK (Interactive Flat Panel Style) */}
       <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1 px-2.5 py-2 rounded-2xl bg-slate-900/95 border border-slate-700/80 backdrop-blur-md shadow-2xl max-w-[96vw]">
         {/* Select */}
@@ -1777,6 +1933,40 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
           {toast}
         </div>
       )}
+
+      {/* Image Crop Modal */}
+      {(() => {
+        const cropEl = croppingImageId
+          ? currentPage.elements.find((el) => el.id === croppingImageId && el.type === 'image')
+          : null;
+        if (!cropEl || cropEl.type !== 'image') return null;
+
+        return (
+          <ImageCropModal
+            src={cropEl.src}
+            onClose={() => setCroppingImageId(null)}
+            onApply={(croppedSrc, cw, ch) => {
+              const img = new Image();
+              img.onload = () => {
+                imageCacheRef.current.set(croppedSrc, img);
+                const maxW = Math.min(540, Math.max(200, cropEl.w));
+                const ratio = Math.min(1, maxW / cw);
+                updateCurrentPage((p) => ({
+                  ...p,
+                  elements: p.elements.map((el) =>
+                    el.id === cropEl.id && el.type === 'image'
+                      ? { ...el, src: croppedSrc, w: cw * ratio, h: ch * ratio }
+                      : el
+                  ),
+                }));
+                setCroppingImageId(null);
+                showToast('ইমেজ ক্রপ করা হয়েছে!');
+              };
+              img.src = croppedSrc;
+            }}
+          />
+        );
+      })()}
 
       {/* Recording Finished Modal */}
       {finishedRec && (
