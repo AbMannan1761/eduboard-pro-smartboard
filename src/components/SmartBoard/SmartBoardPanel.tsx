@@ -74,6 +74,7 @@ import {
 } from './canvasRenderer';
 import { TeachingOverlays } from './TeachingOverlays';
 import { WebcamPiP } from './WebcamPiP';
+import { VoiceDictationBar } from './VoiceDictationBar';
 import { exportBoardToPdf, importPdfAsPages } from '../../utils/pdfUtils';
 
 interface SmartBoardPanelProps {
@@ -133,6 +134,10 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
 
   // Webcam PiP
   const [showWebcam, setShowWebcam] = useState(false);
+
+  // Bangla / English Voice-to-Text Dictation
+  const [showVoiceDictation, setShowVoiceDictation] = useState(false);
+  const voiceCursorYRef = useRef<number>(110);
 
   // Fullscreen state
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -1417,6 +1422,18 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
           <Type className="w-5 h-5" />
         </DockBtn>
 
+        {/* Bangla / English Voice-to-Text */}
+        <DockBtn
+          active={showVoiceDictation}
+          onClick={() => {
+            setShowVoiceDictation((v) => !v);
+            setOpenMenu(null);
+          }}
+          title="Bangla Voice-to-Text (মুখে বলুন, বোর্ডে লেখা হবে)"
+        >
+          <Mic className={`w-5 h-5 ${showVoiceDictation ? 'text-white animate-pulse' : 'text-emerald-400'}`} />
+        </DockBtn>
+
         {/* Sticky Note */}
         <DockBtn
           active={tool === 'sticky'}
@@ -1679,6 +1696,42 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
 
       {/* Teacher Webcam PiP */}
       {showWebcam && <WebcamPiP onClose={() => setShowWebcam(false)} />}
+
+      {/* Bangla / English Voice-to-Text Dictation Bar */}
+      {showVoiceDictation && (
+        <VoiceDictationBar
+          onClose={() => setShowVoiceDictation(false)}
+          onInsertText={(spokenText) => {
+            const lineCount = spokenText.split('\n').length;
+            const worldX = (90 - viewport.x) / viewport.scale;
+            const worldY = (voiceCursorYRef.current - viewport.y) / viewport.scale;
+            const newId = generateId('txt');
+            updateCurrentPage((p) => ({
+              ...p,
+              elements: [
+                ...p.elements,
+                {
+                  id: newId,
+                  type: 'text',
+                  x: worldX,
+                  y: worldY,
+                  text: spokenText,
+                  color,
+                  fontSize: 28,
+                  bold: false,
+                },
+              ],
+            }));
+            voiceCursorYRef.current =
+              voiceCursorYRef.current + lineCount * 42 + 18 > window.innerHeight - 170
+                ? 110
+                : voiceCursorYRef.current + lineCount * 42 + 18;
+            setSelectedId(newId);
+            setTool('select');
+            showToast('বোর্ডে লেখা যোগ হয়েছে! (ড্র্যাগ করে সরাতে পারবেন)');
+          }}
+        />
+      )}
 
       {/* Toast Notification */}
       {toast && (
