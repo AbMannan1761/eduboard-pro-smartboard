@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import Peer, { type DataConnection, type MediaConnection } from 'peerjs';
 import {
   Camera,
   RefreshCw,
@@ -10,69 +9,30 @@ import {
   AlertCircle,
   GraduationCap,
 } from 'lucide-react';
+import { openRelayChannel, type RelayChannel } from '../utils/realtimeRelay';
 
 interface PhoneCamSenderProps {
   targetPeerId: string;
 }
 
-const PEER_CONFIG = {
-  debug: 0,
-  config: {
-    iceServers: [
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' },
-      { urls: 'stun:stun2.l.google.com:19302' },
-      { urls: 'stun:stun3.l.google.com:19302' },
-      { urls: 'stun:stun4.l.google.com:19302' },
-    ],
-  },
-};
-
 export const PhoneCamSender: React.FC<PhoneCamSenderProps> = ({ targetPeerId }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const peerRef = useRef<Peer | null>(null);
-  const callRef = useRef<MediaConnection | null>(null);
-  const connRef = useRef<DataConnection | null>(null);
-  const frameIntervalRef = useRef<number | null>(null);
-  const mediaConnectedRef = useRef<boolean>(false);
+  const channelRef = useRef<RelayChannel | null>(null);
+  const frameTimerRef = useRef<number | null>(null);
 
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [torchOn, setTorchOn] = useState(false);
   const [status, setStatus] = useState<'starting' | 'connecting' | 'connected' | 'error'>('starting');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const stopFrameLoop = () => {
-    if (frameIntervalRef.current !== null) {
-      window.clearInterval(frameIntervalRef.current);
-      frameIntervalRef.current = null;
-    }
-  };
-
   const cleanup = useCallback(() => {
-    stopFrameLoop();
-    mediaConnectedRef.current = false;
-
-    try {
-      callRef.current?.close();
-    } catch {
-      // ignore
+    if (frameTimerRef.current !== null) {
+      window.clearInterval(frameTimerRef.current);
+      frameTimerRef.current = null;
     }
-    callRef.current = null;
-
-    try {
-      connRef.current?.close();
-    } catch {
-      // ignore
-    }
-    connRef.current = null;
-
-    try {
-      peerRef.current?.destroy();
-    } catch {
-      // ignore
-    }
-    peerRef.current = null;
+    channelRef.current?.close();
+    channelRef.current = null;
 
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
@@ -80,35 +40,7 @@ export const PhoneCamSender: React.FC<PhoneCamSenderProps> = ({ targetPeerId }) 
     }
   }, []);
 
-  const startDataFrameFallback = (conn: DataConnection) => {
-    stopFrameLoop();
-    const canvas = document.createElement('canvas');
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    frameIntervalRef.current = window.setInterval(() => {
-      if (mediaConnectedRef.current || !conn.open) {
-        if (mediaConnectedRef.current) stopFrameLoop();
-        return;
-      }
-      const v = videoRef.current;
-      if (!v || v.videoWidth === 0) return;
-
-      const targetW = 720;
-      const scale = targetW / v.videoWidth;
-      canvas.width = targetW;
-      canvas.height = Math.round(v.videoHeight * scale);
-      ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.65);
-      try {
-        conn.send({ type: 'frame', data: dataUrl });
-      } catch {
-        // ignore transient send errors
-      }
-    }, 110); // ~9 FPS crisp fallback
-  };
-
-  const startCameraAndCall = useCallback(
+  const startCameraAndStream = useCallback(
     async (mode: 'environment' | 'user') => {
       cleanup();
       setStatus('starting');
@@ -121,7 +53,7 @@ export const PhoneCamSender: React.FC<PhoneCamSenderProps> = ({ targetPeerId }) 
             facingMode: { ideal: mode },
             width: { ideal: 1280 },
             height: { ideal: 720 },
-            frameRate: { ideal: 30 },
+            frameRate: { ideal: 24 },
           },
           audio: false,
         });
@@ -132,7 +64,6 @@ export const PhoneCamSender: React.FC<PhoneCamSenderProps> = ({ targetPeerId }) 
           videoRef.current.play().catch(() => {});
         }
 
-        // Keep screen awake on the notebook stand
         try {
           const nav = navigator as unknown as {
             wakeLock?: { request: (type: 'screen') => Promise<unknown> };
@@ -144,57 +75,38 @@ export const PhoneCamSender: React.FC<PhoneCamSenderProps> = ({ targetPeerId }) 
 
         setStatus('connecting');
 
-        const peer = new Peer(PEER_CONFIG);
-        peerRef.current = peer;
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d');
 
-        peer.on('open', () => {
-          // 1. Primary HD WebRTC Video Call
-          const call = peer.call(targetPeerId, stream);
-          callRef.current = call;
-
-          const pc = call.peerConnection;
-          if (pc) {
-            pc.addEventListener('connectionstatechange', () => {
-              if (pc.connectionState === 'connected') {
-                mediaConnectedRef.current = true;
-                stopFrameLoop();
-                setStatus('connected');
-                setErrorMsg(null);
-              }
-            });
-          }
-
-          // 2. DataChannel Handshake + Automatic Safe Fallback
-          const conn = peer.connect(targetPeerId, { reliable: false });
-          connRef.current = conn;
-
-          conn.on('open', () => {
+        const channel = openRelayChannel({
+          roomId: targetPeerId,
+          role: 'client',
+          onConnect: () => {
             setStatus('connected');
             setErrorMsg(null);
-            // If WebRTC video hasn't connected within 2.5s, auto-stream crisp frames!
-            window.setTimeout(() => {
-              if (!mediaConnectedRef.current && conn.open) {
-                startDataFrameFallback(conn);
-              }
-            }, 2500);
-          });
+            channel.publish({ type: 'hello' });
 
-          conn.on('close', () => {
-            if (!mediaConnectedRef.current) {
-              stopFrameLoop();
-              setStatus('error');
-              setErrorMsg('ল্যাপটপের সাথে কানেকশন বিচ্ছিন্ন হয়েছে। Reconnect দিন।');
-            }
-          });
+            if (frameTimerRef.current !== null) window.clearInterval(frameTimerRef.current);
+            frameTimerRef.current = window.setInterval(() => {
+              const v = videoRef.current;
+              if (!v || !ctx || v.videoWidth === 0) return;
+              const targetW = 720;
+              const scale = targetW / v.videoWidth;
+              canvas.width = targetW;
+              canvas.height = Math.round(v.videoHeight * scale);
+              ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
+              const dataUrl = canvas.toDataURL('image/jpeg', 0.62);
+              channel.publish({ type: 'frame', data: dataUrl });
+            }, 100); // ~10 FPS crisp firewall-proof notebook stream
+          },
+          onMessage: () => {},
+          onError: (msg) => {
+            setStatus('error');
+            setErrorMsg(`কানেকশন এরর: ${msg}`);
+          },
         });
 
-        peer.on('error', (err) => {
-          console.error('PeerJS sender error:', err);
-          setStatus('error');
-          setErrorMsg(
-            `কানেক্ট হয়নি (${err.type})। ল্যাপটপে Document Camera (Phone QR) খোলা আছে কিনা দেখুন এবং একই Wi-Fi ব্যবহার করুন।`
-          );
-        });
+        channelRef.current = channel;
       } catch (err) {
         console.error(err);
         setStatus('error');
@@ -207,9 +119,9 @@ export const PhoneCamSender: React.FC<PhoneCamSenderProps> = ({ targetPeerId }) 
   );
 
   useEffect(() => {
-    startCameraAndCall(facingMode);
+    startCameraAndStream(facingMode);
     return () => cleanup();
-  }, [facingMode, startCameraAndCall, cleanup]);
+  }, [facingMode, startCameraAndStream, cleanup]);
 
   const toggleTorch = async () => {
     const track = streamRef.current?.getVideoTracks()[0];
@@ -227,7 +139,6 @@ export const PhoneCamSender: React.FC<PhoneCamSenderProps> = ({ targetPeerId }) 
 
   return (
     <div className="min-h-screen bg-slate-950 text-white flex flex-col justify-between">
-      {/* Top Bar */}
       <header className="px-4 py-3 bg-slate-900/90 border-b border-slate-800 flex items-center justify-between">
         <div className="flex items-center gap-2.5">
           <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-indigo-500 to-emerald-400 flex items-center justify-center">
@@ -267,7 +178,6 @@ export const PhoneCamSender: React.FC<PhoneCamSenderProps> = ({ targetPeerId }) 
         </div>
       </header>
 
-      {/* Live Camera Viewfinder */}
       <main className="flex-1 relative bg-black flex items-center justify-center overflow-hidden">
         <video
           ref={videoRef}
@@ -287,7 +197,7 @@ export const PhoneCamSender: React.FC<PhoneCamSenderProps> = ({ targetPeerId }) 
           <div className="absolute inset-x-4 bottom-6 p-4 rounded-2xl bg-slate-900/95 border border-rose-500/40 text-center space-y-3 shadow-2xl">
             <p className="text-xs text-rose-200 leading-relaxed">{errorMsg}</p>
             <button
-              onClick={() => startCameraAndCall(facingMode)}
+              onClick={() => startCameraAndStream(facingMode)}
               className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
             >
               <RefreshCw className="w-3.5 h-3.5" />
@@ -297,7 +207,6 @@ export const PhoneCamSender: React.FC<PhoneCamSenderProps> = ({ targetPeerId }) 
         )}
       </main>
 
-      {/* Bottom Mobile Controls */}
       <footer className="px-4 py-4 bg-slate-900 border-t border-slate-800 flex items-center justify-around">
         <button
           onClick={() => setFacingMode((m) => (m === 'environment' ? 'user' : 'environment'))}
@@ -320,7 +229,7 @@ export const PhoneCamSender: React.FC<PhoneCamSenderProps> = ({ targetPeerId }) 
         </button>
 
         <button
-          onClick={() => startCameraAndCall(facingMode)}
+          onClick={() => startCameraAndStream(facingMode)}
           className="flex flex-col items-center gap-1 text-xs text-slate-300 hover:text-white cursor-pointer"
         >
           <div className="p-3 rounded-2xl bg-indigo-600 text-white">

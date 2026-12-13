@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import Peer, { type DataConnection } from 'peerjs';
 import {
   Pen,
   Highlighter,
@@ -17,48 +16,31 @@ import {
   Hand,
 } from 'lucide-react';
 import { INK_COLORS } from '../types/board';
+import { openRelayChannel, type RelayChannel } from '../utils/realtimeRelay';
 
 interface WritingPadSenderProps {
   targetPeerId: string;
 }
 
-const PEER_CONFIG = {
-  debug: 0,
-  config: {
-    iceServers: [
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' },
-      { urls: 'stun:stun2.l.google.com:19302' },
-    ],
-  },
-};
-
 type PadTool = 'pen' | 'highlighter' | 'laser' | 'eraser';
 
 export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const peerRef = useRef<Peer | null>(null);
-  const connRef = useRef<DataConnection | null>(null);
+  const channelRef = useRef<RelayChannel | null>(null);
   const isDrawingRef = useRef(false);
   const currentStrokeIdRef = useRef<string | null>(null);
   const lastPointRef = useRef<{ x: number; y: number } | null>(null);
+  const lastSendTimeRef = useRef<number>(0);
 
   const [status, setStatus] = useState<'connecting' | 'connected' | 'error'>('connecting');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [tool, setTool] = useState<PadTool>('pen');
   const [color, setColor] = useState<string>('#ffffff');
   const [width, setWidth] = useState<number>(4);
-  const [penOnly, setPenOnly] = useState<boolean>(false); // Palm rejection mode for tablets with stylus
+  const [penOnly, setPenOnly] = useState<boolean>(false);
 
   const sendMsg = useCallback((payload: Record<string, unknown>) => {
-    const conn = connRef.current;
-    if (conn && conn.open) {
-      try {
-        conn.send(payload);
-      } catch {
-        // ignore transient send error
-      }
-    }
+    channelRef.current?.publish(payload);
   }, []);
 
   const clearLocalCanvas = useCallback(() => {
@@ -71,63 +53,42 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
   }, []);
 
   const connectToBoard = useCallback(() => {
-    try {
-      connRef.current?.close();
-    } catch {
-      // ignore
-    }
-    try {
-      peerRef.current?.destroy();
-    } catch {
-      // ignore
-    }
-
+    channelRef.current?.close();
     setStatus('connecting');
     setErrorMsg(null);
 
-    const peer = new Peer(PEER_CONFIG);
-    peerRef.current = peer;
-
-    peer.on('open', () => {
-      const conn = peer.connect(targetPeerId, { reliable: true });
-      connRef.current = conn;
-
-      conn.on('open', () => {
+    const channel = openRelayChannel({
+      roomId: targetPeerId,
+      role: 'client',
+      onConnect: () => {
+        // Send handshake immediately; even if laptop answers ack or we already subscribed, mark connected!
+        channel.publish({ type: 'hello' });
         setStatus('connected');
         setErrorMsg(null);
-      });
-
-      conn.on('data', (raw) => {
-        const msg = raw as { type?: string };
-        if (msg?.type === 'clearLocal') {
-          clearLocalCanvas();
+      },
+      onMessage: (data) => {
+        if (data.type === 'ack' || data.type === 'pong') {
+          setStatus('connected');
+          setErrorMsg(null);
         }
-      });
-
-      conn.on('close', () => {
+      },
+      onError: (msg) => {
         setStatus('error');
-        setErrorMsg('ল্যাপটপের সাথে কানেকশন বিচ্ছিন্ন হয়েছে। Reconnect ট্যাপ করুন।');
-      });
-
-      conn.on('error', () => {
-        setStatus('error');
-        setErrorMsg('কানেকশন এরর। আবার চেষ্টা করুন।');
-      });
+        setErrorMsg(`কানেকশন এরর: ${msg}`);
+      },
     });
 
-    peer.on('error', (err) => {
-      console.error('WritingPad peer error:', err);
-      setStatus('error');
-      setErrorMsg(
-        `কানেক্ট হয়নি (${err.type})। ল্যাপটপে Writing Pad QR খোলা আছে কিনা দেখুন।`
-      );
-    });
-  }, [targetPeerId, clearLocalCanvas]);
+    channelRef.current = channel;
+  }, [targetPeerId]);
 
   useEffect(() => {
     connectToBoard();
 
-    // Keep tablet screen awake while writing
+    // Periodic heartbeat so laptop knows tablet is still live
+    const hb = window.setInterval(() => {
+      channelRef.current?.publish({ type: 'ping' });
+    }, 5000);
+
     try {
       const nav = navigator as unknown as {
         wakeLock?: { request: (type: 'screen') => Promise<unknown> };
@@ -138,27 +99,21 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
     }
 
     return () => {
-      try {
-        connRef.current?.close();
-      } catch {
-        // ignore
-      }
-      try {
-        peerRef.current?.destroy();
-      } catch {
-        // ignore
-      }
+      window.clearInterval(hb);
+      channelRef.current?.close();
     };
   }, [connectToBoard]);
 
-  // Keep canvas sized cleanly to container
   useEffect(() => {
     const resize = () => {
       const canvas = canvasRef.current;
       if (!canvas) return;
       const dpr = window.devicePixelRatio || 1;
       const rect = canvas.getBoundingClientRect();
-      if (canvas.width !== Math.round(rect.width * dpr) || canvas.height !== Math.round(rect.height * dpr)) {
+      if (
+        canvas.width !== Math.round(rect.width * dpr) ||
+        canvas.height !== Math.round(rect.height * dpr)
+      ) {
         canvas.width = Math.round(rect.width * dpr);
         canvas.height = Math.round(rect.height * dpr);
       }
@@ -175,8 +130,8 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
     return {
       x,
       y,
-      nx: Math.max(0, Math.min(1, x / rect.width)),
-      ny: Math.max(0, Math.min(1, y / rect.height)),
+      nx: +Math.max(0, Math.min(1, x / rect.width)).toFixed(4),
+      ny: +Math.max(0, Math.min(1, y / rect.height)).toFixed(4),
     };
   };
 
@@ -201,7 +156,7 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (penOnly && e.pointerType === 'touch') return; // Palm rejection!
+    if (penOnly && e.pointerType === 'touch') return;
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
 
@@ -237,10 +192,11 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (penOnly && e.pointerType === 'touch') return;
     const pt = getNormalizedPoint(e);
+    const now = performance.now();
 
     if (!isDrawingRef.current) {
-      // Send live stylus hover cursor to laptop!
-      if (e.pointerType === 'pen' || e.pointerType === 'mouse') {
+      if ((e.pointerType === 'pen' || e.pointerType === 'mouse') && now - lastSendTimeRef.current > 45) {
+        lastSendTimeRef.current = now;
         sendMsg({ type: 'hover', nx: pt.nx, ny: pt.ny });
       }
       return;
@@ -249,16 +205,22 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
     e.preventDefault();
 
     if (tool === 'laser') {
-      sendMsg({ type: 'laser', nx: pt.nx, ny: pt.ny });
+      if (now - lastSendTimeRef.current > 25) {
+        lastSendTimeRef.current = now;
+        sendMsg({ type: 'laser', nx: pt.nx, ny: pt.ny });
+      }
       return;
     }
     if (tool === 'eraser') {
-      sendMsg({ type: 'erase', nx: pt.nx, ny: pt.ny });
+      if (now - lastSendTimeRef.current > 35) {
+        lastSendTimeRef.current = now;
+        sendMsg({ type: 'erase', nx: pt.nx, ny: pt.ny });
+      }
       return;
     }
 
     const last = lastPointRef.current;
-    if (last && Math.hypot(pt.x - last.x, pt.y - last.y) < 1.5) return;
+    if (last && Math.hypot(pt.x - last.x, pt.y - last.y) < 2) return;
 
     if (last) {
       drawLocalSegment(last.x, last.y, pt.x, pt.y);
@@ -289,7 +251,6 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
 
   return (
     <div className="fixed inset-0 bg-slate-950 text-white flex flex-col select-none overflow-hidden">
-      {/* Top Bar */}
       <header className="px-3 py-2 bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           <div className="w-7 h-7 rounded-lg bg-gradient-to-tr from-indigo-500 to-cyan-400 flex items-center justify-center shrink-0">
@@ -301,7 +262,6 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
           </div>
         </div>
 
-        {/* Slide & Undo Controls */}
         <div className="flex items-center gap-1">
           <button
             onClick={() => {
@@ -324,9 +284,7 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
             <ChevronRight className="w-4 h-4" />
           </button>
           <button
-            onClick={() => {
-              sendMsg({ type: 'undo' });
-            }}
+            onClick={() => sendMsg({ type: 'undo' })}
             title="Undo on Board"
             className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
           >
@@ -334,7 +292,7 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
           </button>
           <button
             onClick={() => setPenOnly((p) => !p)}
-            title="Stylus Pen Only (Palm Rejection — হাতের তালু লাগলেও দাগ পড়বে না)"
+            title="Stylus Pen Only (Palm Rejection)"
             className={`px-2 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer ${
               penOnly ? 'bg-amber-500 text-slate-950' : 'bg-slate-800 text-slate-300'
             }`}
@@ -344,7 +302,6 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
           </button>
         </div>
 
-        {/* Connection Pill */}
         <div
           className={`px-2.5 py-1 rounded-full text-[11px] font-semibold flex items-center gap-1 shrink-0 ${
             status === 'connected'
@@ -373,9 +330,7 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
         </div>
       </header>
 
-      {/* Full-Screen Tablet Writing Surface */}
       <main className="flex-1 relative bg-slate-950 overflow-hidden">
-        {/* Subtle dot grid guide */}
         <div
           className="absolute inset-0 pointer-events-none opacity-25"
           style={{
@@ -384,9 +339,9 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
           }}
         />
 
-        <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 text-[11px] text-slate-500 font-medium whitespace-nowrap">
+        <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 text-[11px] text-slate-400 font-medium whitespace-nowrap">
           {status === 'connected'
-            ? 'এখানে পেন দিয়ে লিখুন — ল্যাপটপের স্মার্টবোর্ডে লাইভ উঠবে ✍️'
+            ? '🟢 কানেক্টেড! এখানে পেন দিয়ে লিখুন — ল্যাপটপে লাইভ উঠবে ✍️'
             : 'ল্যাপটপের সাথে কানেক্ট হচ্ছে...'}
         </div>
 
@@ -413,9 +368,7 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
         )}
       </main>
 
-      {/* Bottom Compact Tablet Toolbar */}
       <footer className="px-3 py-2 bg-slate-900 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 shrink-0">
-        {/* Tools */}
         <div className="flex items-center gap-1">
           {(
             [
@@ -440,7 +393,6 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
           ))}
         </div>
 
-        {/* Ink Colors */}
         <div className="flex items-center gap-1.5">
           {INK_COLORS.slice(0, 6).map((c) => (
             <button
@@ -454,7 +406,6 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
           ))}
         </div>
 
-        {/* Thickness + Clear Pad View */}
         <div className="flex items-center gap-2">
           <input
             type="range"
@@ -466,7 +417,7 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
           />
           <button
             onClick={clearLocalCanvas}
-            title="Clear Tablet Preview Only (বোর্ড মুছবে না)"
+            title="Clear Tablet Preview Only"
             className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-medium flex items-center gap-1 cursor-pointer"
           >
             <Trash2 className="w-3.5 h-3.5 text-rose-400" />

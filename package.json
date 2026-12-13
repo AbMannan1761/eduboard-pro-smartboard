@@ -12,6 +12,7 @@
   "dependencies": {
     "jspdf": "^4.2.1",
     "lucide-react": "^1.91.0",
+    "mqtt": "^5.17.0",
     "pdfjs-dist": "^6.5.438",
     "peerjs": "^1.5.5",
     "qrcode": "^1.5.4",

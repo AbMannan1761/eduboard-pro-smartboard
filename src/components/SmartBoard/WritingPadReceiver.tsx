@@ -1,5 +1,4 @@
 import React, { useEffect, useRef, useState } from 'react';
-import Peer from 'peerjs';
 import QRCode from 'qrcode';
 import {
   X,
@@ -12,6 +11,7 @@ import {
   CheckCircle2,
   QrCode,
 } from 'lucide-react';
+import { openRelayChannel } from '../../utils/realtimeRelay';
 
 export interface RemotePadEvent {
   type: 'hover' | 'start' | 'move' | 'end' | 'erase' | 'laser' | 'undo' | 'prevPage' | 'nextPage';
@@ -29,19 +29,8 @@ interface WritingPadReceiverProps {
   onClose: () => void;
 }
 
-const PEER_CONFIG = {
-  debug: 0,
-  config: {
-    iceServers: [
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' },
-      { urls: 'stun:stun2.l.google.com:19302' },
-    ],
-  },
-};
-
-function createPadPeerId(): string {
-  return `eduboard-pad-${Math.random().toString(36).slice(2, 7)}`;
+function createPadRoomId(): string {
+  return `pad-${Math.random().toString(36).slice(2, 8)}`;
 }
 
 export const WritingPadReceiver: React.FC<WritingPadReceiverProps> = ({
@@ -51,15 +40,15 @@ export const WritingPadReceiver: React.FC<WritingPadReceiverProps> = ({
   const onPadEventRef = useRef(onPadEvent);
   onPadEventRef.current = onPadEvent;
 
-  const [peerId, setPeerId] = useState<string>(() => createPadPeerId());
-  const [peerReady, setPeerReady] = useState(false);
+  const [roomId, setRoomId] = useState<string>(() => createPadRoomId());
+  const [serverReady, setServerReady] = useState(false);
   const [connected, setConnected] = useState(false);
   const [showQrModal, setShowQrModal] = useState(true);
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const shareUrl = `${window.location.origin}${window.location.pathname}?writingpad=${peerId}`;
+  const shareUrl = `${window.location.origin}${window.location.pathname}?writingpad=${roomId}`;
 
   useEffect(() => {
     QRCode.toDataURL(shareUrl, {
@@ -74,61 +63,45 @@ export const WritingPadReceiver: React.FC<WritingPadReceiverProps> = ({
   useEffect(() => {
     let cancelled = false;
     setError(null);
-    setPeerReady(false);
+    setServerReady(false);
     setConnected(false);
 
-    const peer = new Peer(peerId, PEER_CONFIG);
-
-    peer.on('open', () => {
-      if (!cancelled) {
-        setPeerReady(true);
-        setError(null);
-      }
-    });
-
-    peer.on('connection', (conn) => {
-      conn.on('open', () => {
+    const channel = openRelayChannel({
+      roomId,
+      role: 'host',
+      onConnect: () => {
         if (!cancelled) {
-          setConnected(true);
-          setShowQrModal(false); // Auto-minimize once tablet connects so board is 100% unobstructed!
+          setServerReady(true);
           setError(null);
         }
-      });
-
-      conn.on('data', (raw) => {
+      },
+      onMessage: (data) => {
         if (cancelled) return;
-        const ev = raw as RemotePadEvent;
-        if (ev && ev.type) {
-          onPadEventRef.current(ev);
+        const type = data.type as string;
+        if (type === 'hello') {
+          setConnected(true);
+          setShowQrModal(false);
+          channel.publish({ type: 'ack' });
+          return;
         }
-      });
-
-      conn.on('close', () => {
-        if (!cancelled) {
-          setConnected(false);
+        if (type === 'ping') {
+          setConnected(true);
+          channel.publish({ type: 'pong' });
+          return;
         }
-      });
-    });
-
-    peer.on('error', (err) => {
-      console.error('WritingPad receiver error:', err);
-      if (cancelled) return;
-      if (err.type === 'unavailable-id') {
-        setPeerId(createPadPeerId());
-      } else {
-        setError(`কানেকশন এরর (${err.type})। নতুন QR তৈরি করে চেষ্টা করুন।`);
-      }
+        setConnected(true);
+        onPadEventRef.current(data as unknown as RemotePadEvent);
+      },
+      onError: (msg) => {
+        if (!cancelled) setError(msg);
+      },
     });
 
     return () => {
       cancelled = true;
-      try {
-        peer.destroy();
-      } catch {
-        // ignore
-      }
+      channel.close();
     };
-  }, [peerId]);
+  }, [roomId]);
 
   const copyLink = () => {
     navigator.clipboard.writeText(shareUrl).catch(() => {});
@@ -136,7 +109,6 @@ export const WritingPadReceiver: React.FC<WritingPadReceiverProps> = ({
     window.setTimeout(() => setCopied(false), 2000);
   };
 
-  // Compact Floating Status Pill when minimized / connected
   if (!showQrModal) {
     return (
       <div className="fixed top-20 right-4 z-40 flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-900/95 border border-emerald-500/50 shadow-xl backdrop-blur-md text-xs text-white">
@@ -166,7 +138,6 @@ export const WritingPadReceiver: React.FC<WritingPadReceiverProps> = ({
 
   return (
     <div className="fixed top-20 right-4 z-40 w-[340px] max-w-[92vw] rounded-2xl bg-slate-900/95 border border-indigo-500/50 shadow-2xl backdrop-blur-md overflow-hidden text-white">
-      {/* Header */}
       <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
         <div className="flex items-center gap-2">
           <Tablet className="w-4 h-4 text-indigo-400" />
@@ -190,7 +161,6 @@ export const WritingPadReceiver: React.FC<WritingPadReceiverProps> = ({
         </div>
       </div>
 
-      {/* Body */}
       <div className="p-4 flex flex-col items-center text-center space-y-3">
         <p className="text-xs text-slate-200 font-medium leading-relaxed">
           আপনার মোবাইল বা ট্যাবকে ওয়্যারলেস রাইটিং প্যাড হিসেবে ব্যবহার করুন!
@@ -203,7 +173,7 @@ export const WritingPadReceiver: React.FC<WritingPadReceiverProps> = ({
               <span>{error}</span>
             </div>
             <button
-              onClick={() => setPeerId(createPadPeerId())}
+              onClick={() => setRoomId(createPadRoomId())}
               className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
             >
               <RefreshCw className="w-3.5 h-3.5" />
@@ -228,13 +198,13 @@ export const WritingPadReceiver: React.FC<WritingPadReceiverProps> = ({
             className={`px-2.5 py-1 rounded-lg border font-mono text-[11px] flex items-center gap-1.5 ${
               connected
                 ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                : peerReady
+                : serverReady
                 ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-300'
                 : 'bg-slate-800 border-slate-700 text-amber-300'
             }`}
           >
-            <Wifi className={`w-3 h-3 ${connected || peerReady ? '' : 'animate-pulse'}`} />
-            {connected ? 'Connected!' : peerReady ? `Ready (${peerId})` : 'Connecting...'}
+            <Wifi className={`w-3 h-3 ${connected || serverReady ? '' : 'animate-pulse'}`} />
+            {connected ? 'Connected!' : serverReady ? `Ready (${roomId})` : 'Connecting...'}
           </span>
 
           <button
