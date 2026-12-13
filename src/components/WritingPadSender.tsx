@@ -58,6 +58,55 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
     setStatus('connecting');
     setErrorMsg(null);
 
+    const isUsbDirect = new URLSearchParams(window.location.search).get('usb') === '1';
+
+    if (isUsbDirect) {
+      const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${wsProto}//${window.location.host}/?role=client`);
+      const usbChannel: RelayChannel = {
+        publish(payload) {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify(payload));
+          }
+        },
+        close() {
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+        },
+      };
+
+      ws.onopen = () => {
+        usbChannel.publish({ type: 'hello' });
+        setStatus('connected');
+        setErrorMsg(null);
+      };
+      ws.onmessage = (ev) => {
+        try {
+          const data = JSON.parse(String(ev.data)) as { type?: string };
+          if (data.type === 'ack' || data.type === 'pong') {
+            setStatus('connected');
+            setErrorMsg(null);
+          }
+        } catch {
+          // ignore
+        }
+      };
+      ws.onerror = () => {
+        setStatus('error');
+        setErrorMsg('USB Bridge কানেকশন পাওয়া যায়নি। ল্যাপটপে start-usb-pad.bat চালু আছে কিনা দেখুন।');
+      };
+      ws.onclose = () => {
+        setStatus('error');
+        setErrorMsg('USB কানেকশন বিচ্ছিন্ন হয়েছে। Reconnect ট্যাপ করুন।');
+      };
+
+      channelRef.current = usbChannel;
+      return;
+    }
+
     const channel = openRelayChannel({
       roomId: targetPeerId,
       role: 'client',
