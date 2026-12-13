@@ -152,6 +152,7 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
 
   // Wireless Mobile / Tablet Writing Pad (QR Code Companion)
   const [showWritingPad, setShowWritingPad] = useState(false);
+  const [padSyncTick, setPadSyncTick] = useState(0);
   const remoteHoverRef = useRef<{ x: number; y: number; time: number } | null>(null);
 
   // Bangla / English Voice-to-Text Dictation
@@ -327,14 +328,22 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleUndo, handleRedo, selectedId, deleteSelected, board.pages.length]);
 
-  // Preload current page background image if any
+  // Preload current page background image if any, and bump padSyncTick once loaded so Tablet sees PDF immediately!
   useEffect(() => {
     if (currentPage.backgroundImage && !imageCacheRef.current.has(currentPage.backgroundImage)) {
       const img = new Image();
+      img.onload = () => setPadSyncTick((t) => t + 1);
       img.src = currentPage.backgroundImage;
       imageCacheRef.current.set(currentPage.backgroundImage, img);
     }
   }, [currentPage.backgroundImage]);
+
+  // Bump sync version whenever board content, slide index, or viewport changes
+  useEffect(() => {
+    if (showWritingPad) {
+      setPadSyncTick((t) => t + 1);
+    }
+  }, [showWritingPad, board.updatedAt, pageIdx, viewport]);
 
   // Main Canvas Render Loop
   useEffect(() => {
@@ -1931,6 +1940,28 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
       {/* Wireless Tablet / Mobile Writing Pad Receiver */}
       {showWritingPad && (
         <WritingPadReceiver
+          syncVersion={padSyncTick}
+          getBoardSnapshot={() => {
+            const canvas = canvasRef.current;
+            if (!canvas || canvas.width === 0 || canvas.height === 0) return null;
+            const rect = canvas.getBoundingClientRect();
+            const aspectRatio = rect.width / Math.max(1, rect.height);
+            const maxW = 1024;
+            const targetW = Math.min(maxW, Math.round(rect.width));
+            const targetH = Math.max(1, Math.round(targetW / aspectRatio));
+            const off = document.createElement('canvas');
+            off.width = targetW;
+            off.height = targetH;
+            const ctx = off.getContext('2d');
+            if (!ctx) return null;
+            ctx.drawImage(canvas, 0, 0, targetW, targetH);
+            return {
+              image: off.toDataURL('image/jpeg', 0.68),
+              aspectRatio,
+              pageIdx: pageIdxRef.current,
+              totalPages: boardRef.current.pages.length,
+            };
+          }}
           onClose={() => setShowWritingPad(false)}
           onPadEvent={(ev: RemotePadEvent) => {
             if (ev.type === 'undo') {

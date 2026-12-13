@@ -25,6 +25,7 @@ interface WritingPadSenderProps {
 type PadTool = 'pen' | 'highlighter' | 'laser' | 'eraser';
 
 export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId }) => {
+  const mainRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const channelRef = useRef<RelayChannel | null>(null);
   const isDrawingRef = useRef(false);
@@ -41,6 +42,12 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
   const [color, setColor] = useState<string>('#ffffff');
   const [width, setWidth] = useState<number>(4);
   const [penOnly, setPenOnly] = useState<boolean>(false);
+
+  // Live synced Laptop SmartBoard Mirror state
+  const [syncedImg, setSyncedImg] = useState<string | null>(null);
+  const [boardAspect, setBoardAspect] = useState<number>(16 / 9);
+  const [slideInfo, setSlideInfo] = useState<{ current: number; total: number } | null>(null);
+  const [stageSize, setStageSize] = useState<{ w: number; h: number }>({ w: 800, h: 450 });
 
   const sendMsg = useCallback((payload: Record<string, unknown>, qos: 0 | 1 = 0) => {
     channelRef.current?.publish(payload, qos);
@@ -85,9 +92,24 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
         setErrorMsg(null);
       },
       onMessage: (data) => {
-        if (data.type === 'ack' || data.type === 'pong') {
+        const type = data.type as string;
+        if (type === 'ack' || type === 'pong') {
           setStatus('connected');
           setErrorMsg(null);
+          return;
+        }
+        if (type === 'boardSync' && typeof data.image === 'string') {
+          setSyncedImg(data.image);
+          if (typeof data.aspectRatio === 'number' && data.aspectRatio > 0.3 && data.aspectRatio < 4) {
+            setBoardAspect(data.aspectRatio);
+          }
+          if (typeof data.pageIdx === 'number' && typeof data.totalPages === 'number') {
+            setSlideInfo({ current: data.pageIdx + 1, total: data.totalPages });
+          }
+          // Clear temporary local ink if not mid-stroke, since committed strokes are now in syncedImg!
+          if (!isDrawingRef.current) {
+            clearLocalCanvas();
+          }
         }
       },
       onError: (msg) => {
@@ -97,7 +119,7 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
     });
 
     channelRef.current = channel;
-  }, [targetPeerId]);
+  }, [targetPeerId, clearLocalCanvas]);
 
   useEffect(() => {
     connectToBoard();
@@ -122,24 +144,41 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
     };
   }, [connectToBoard]);
 
+  // Fit the exact 1:1 aspect-ratio stage cleanly inside <main> so Tablet coordinates match Laptop PDF pixel-for-pixel!
   useEffect(() => {
-    const resize = () => {
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const dpr = window.devicePixelRatio || 1;
-      const rect = canvas.getBoundingClientRect();
-      if (
-        canvas.width !== Math.round(rect.width * dpr) ||
-        canvas.height !== Math.round(rect.height * dpr)
-      ) {
-        canvas.width = Math.round(rect.width * dpr);
-        canvas.height = Math.round(rect.height * dpr);
+    const updateStageSize = () => {
+      const el = mainRef.current;
+      if (!el) return;
+      const availW = el.clientWidth;
+      const availH = el.clientHeight;
+      if (availW <= 0 || availH <= 0) return;
+
+      let w = availW;
+      let h = w / boardAspect;
+      if (h > availH) {
+        h = availH;
+        w = h * boardAspect;
       }
+      setStageSize({ w: Math.floor(w), h: Math.floor(h) });
     };
-    resize();
-    window.addEventListener('resize', resize);
-    return () => window.removeEventListener('resize', resize);
-  }, []);
+
+    updateStageSize();
+    window.addEventListener('resize', updateStageSize);
+    return () => window.removeEventListener('resize', updateStageSize);
+  }, [boardAspect]);
+
+  // Keep canvas pixel buffer matched to stageSize
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const dpr = window.devicePixelRatio || 1;
+    const tw = Math.max(1, Math.round(stageSize.w * dpr));
+    const th = Math.max(1, Math.round(stageSize.h * dpr));
+    if (canvas.width !== tw || canvas.height !== th) {
+      canvas.width = tw;
+      canvas.height = th;
+    }
+  }, [stageSize]);
 
   const getNormalizedPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -255,7 +294,6 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
       currentStrokePointsRef.current.push(p);
       pendingBatchRef.current.push(p);
 
-      // Batch stroke points every 20ms (~50Hz) for ultra-smooth low-latency streaming!
       if (batchTimerRef.current === null) {
         batchTimerRef.current = window.setTimeout(flushMoveBatch, 20);
       }
@@ -293,11 +331,12 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
             <GraduationCap className="w-4 h-4 text-white" />
           </div>
           <div className="min-w-0">
-            <div className="text-xs font-bold leading-tight truncate">EduBoard Writing Pad</div>
+            <div className="text-xs font-bold leading-tight truncate">EduBoard Sync Pad</div>
             <div className="text-[10px] text-slate-400 font-mono truncate">{targetPeerId}</div>
           </div>
         </div>
 
+        {/* Slide Switcher + Sync + Undo + Palm Rejection */}
         <div className="flex items-center gap-1">
           <button
             onClick={() => {
@@ -309,6 +348,13 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
           >
             <ChevronLeft className="w-4 h-4" />
           </button>
+
+          {slideInfo && (
+            <span className="px-2 py-1 rounded-lg bg-slate-800/80 text-[11px] font-mono font-semibold text-indigo-300">
+              {slideInfo.current}/{slideInfo.total}
+            </span>
+          )}
+
           <button
             onClick={() => {
               sendMsg({ type: 'nextPage' }, 1);
@@ -319,6 +365,15 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
           >
             <ChevronRight className="w-4 h-4" />
           </button>
+
+          <button
+            onClick={() => sendMsg({ type: 'requestSync' }, 1)}
+            title="Sync Laptop Screen Now (ল্যাপটপের প্যানেল রিফ্রেশ করুন)"
+            className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-400 cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+          </button>
+
           <button
             onClick={() => sendMsg({ type: 'undo' }, 1)}
             title="Undo on Board"
@@ -326,6 +381,7 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
           >
             <Undo2 className="w-4 h-4" />
           </button>
+
           <button
             onClick={() => setPenOnly((p) => !p)}
             title="Stylus Pen Only (Palm Rejection)"
@@ -350,7 +406,7 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
           {status === 'connected' ? (
             <>
               <CheckCircle2 className="w-3.5 h-3.5" />
-              <span>LIVE</span>
+              <span>SYNCED</span>
             </>
           ) : status === 'error' ? (
             <>
@@ -366,29 +422,41 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
         </div>
       </header>
 
-      <main className="flex-1 relative bg-slate-950 overflow-hidden">
+      {/* Centered 1:1 Aspect-Ratio Synced Laptop SmartBoard Stage */}
+      <main
+        ref={mainRef}
+        className="flex-1 relative bg-slate-950 flex items-center justify-center overflow-hidden p-1"
+      >
         <div
-          className="absolute inset-0 pointer-events-none opacity-25"
-          style={{
-            backgroundImage: 'radial-gradient(rgba(148,163,184,0.5) 1px, transparent 1px)',
-            backgroundSize: '28px 28px',
-          }}
-        />
+          style={{ width: stageSize.w, height: stageSize.h }}
+          className="relative rounded-lg overflow-hidden border border-slate-800 shadow-2xl bg-slate-900"
+        >
+          {/* Synced Live Laptop PDF / Slide Background */}
+          {syncedImg ? (
+            <img
+              src={syncedImg}
+              alt="Synced Laptop SmartBoard"
+              draggable={false}
+              className="absolute inset-0 w-full h-full object-fill pointer-events-none select-none"
+            />
+          ) : (
+            <div className="absolute inset-0 flex items-center justify-center text-xs text-slate-400 pointer-events-none">
+              {status === 'connected'
+                ? 'ল্যাপটপের বোর্ড সিঙ্ক হচ্ছে... (এখানেই PDF ও স্লাইড দেখা যাবে)'
+                : 'ক্লাউড সার্ভারের সাথে কানেক্ট হচ্ছে...'}
+            </div>
+          )}
 
-        <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 text-[11px] text-slate-400 font-medium whitespace-nowrap">
-          {status === 'connected'
-            ? '🟢 কানেক্টেড! এখানে পেন দিয়ে লিখুন — ল্যাপটপে লাইভ উঠবে ✍️'
-            : 'ক্লাউড সার্ভারের সাথে কানেক্ট হচ্ছে...'}
+          {/* Transparent Interactive Drawing Layer aligned 1:1 over the synced slide */}
+          <canvas
+            ref={canvasRef}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerUp}
+            className="absolute inset-0 z-10 w-full h-full block smartboard-canvas"
+          />
         </div>
-
-        <canvas
-          ref={canvasRef}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          onPointerCancel={handlePointerUp}
-          className="relative z-10 w-full h-full block smartboard-canvas"
-        />
 
         {errorMsg && (
           <div className="absolute inset-x-4 bottom-4 z-20 p-3.5 rounded-2xl bg-slate-900/95 border border-rose-500/40 text-center space-y-2 shadow-2xl">
@@ -453,11 +521,11 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
           />
           <button
             onClick={clearLocalCanvas}
-            title="Clear Tablet Preview Only"
+            title="Clear Local Preview"
             className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-medium flex items-center gap-1 cursor-pointer"
           >
             <Trash2 className="w-3.5 h-3.5 text-rose-400" />
-            <span>Clear Pad</span>
+            <span>Clear</span>
           </button>
         </div>
       </footer>

@@ -36,8 +36,17 @@ export interface RemotePadEvent {
   points?: { nx: number; ny: number }[];
 }
 
+export interface BoardSyncPayload {
+  image: string;
+  aspectRatio: number;
+  pageIdx: number;
+  totalPages: number;
+}
+
 interface WritingPadReceiverProps {
   onPadEvent: (ev: RemotePadEvent) => void;
+  getBoardSnapshot: () => BoardSyncPayload | null;
+  syncVersion: number;
   onClose: () => void;
 }
 
@@ -47,10 +56,15 @@ function createPadRoomId(): string {
 
 export const WritingPadReceiver: React.FC<WritingPadReceiverProps> = ({
   onPadEvent,
+  getBoardSnapshot,
+  syncVersion,
   onClose,
 }) => {
   const onPadEventRef = useRef(onPadEvent);
   onPadEventRef.current = onPadEvent;
+  const getBoardSnapshotRef = useRef(getBoardSnapshot);
+  getBoardSnapshotRef.current = getBoardSnapshot;
+  const channelRef = useRef<ReturnType<typeof openRelayChannel> | null>(null);
 
   const [roomId, setRoomId] = useState<string>(() => createPadRoomId());
   const [serverReady, setServerReady] = useState(false);
@@ -91,10 +105,14 @@ export const WritingPadReceiver: React.FC<WritingPadReceiverProps> = ({
       onMessage: (data) => {
         if (cancelled) return;
         const type = data.type as string;
-        if (type === 'hello') {
+        if (type === 'hello' || type === 'requestSync') {
           setConnected(true);
           setShowQrModal(false);
           channel.publish({ type: 'ack' });
+          const snap = getBoardSnapshotRef.current();
+          if (snap) {
+            channel.publish({ type: 'boardSync', ...snap }, 1);
+          }
           return;
         }
         if (type === 'ping') {
@@ -110,11 +128,26 @@ export const WritingPadReceiver: React.FC<WritingPadReceiverProps> = ({
       },
     });
 
+    channelRef.current = channel;
+
     return () => {
       cancelled = true;
+      channelRef.current = null;
       channel.close();
     };
   }, [roomId]);
+
+  // Automatically push updated board snapshot to Tablet whenever slide, PDF, theme, or elements change!
+  useEffect(() => {
+    if (!connected || !channelRef.current) return;
+    const timer = window.setTimeout(() => {
+      const snap = getBoardSnapshotRef.current();
+      if (snap && channelRef.current) {
+        channelRef.current.publish({ type: 'boardSync', ...snap }, 0);
+      }
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [connected, syncVersion]);
 
   const copyLink = useCallback(() => {
     navigator.clipboard.writeText(shareUrl).catch(() => {});
