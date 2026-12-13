@@ -3,7 +3,7 @@ import mqtt, { type MqttClient } from 'mqtt';
 const BROKER_URL = 'wss://broker.emqx.io:8084/mqtt';
 
 export interface RelayChannel {
-  publish: (payload: Record<string, unknown>) => void;
+  publish: (payload: Record<string, unknown>, qos?: 0 | 1) => void;
   close: () => void;
 }
 
@@ -54,9 +54,9 @@ export function openRelayChannel(opts: {
   });
 
   return {
-    publish(payload) {
+    publish(payload, qos = 0) {
       if (client.connected) {
-        client.publish(pubTopic, JSON.stringify(payload), { qos: 0 });
+        client.publish(pubTopic, JSON.stringify(payload), { qos });
       }
     },
     close() {

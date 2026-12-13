@@ -29,6 +29,7 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
   const channelRef = useRef<RelayChannel | null>(null);
   const isDrawingRef = useRef(false);
   const currentStrokeIdRef = useRef<string | null>(null);
+  const currentStrokePointsRef = useRef<{ nx: number; ny: number }[]>([]);
   const lastPointRef = useRef<{ x: number; y: number } | null>(null);
   const lastSendTimeRef = useRef<number>(0);
 
@@ -39,8 +40,8 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
   const [width, setWidth] = useState<number>(4);
   const [penOnly, setPenOnly] = useState<boolean>(false);
 
-  const sendMsg = useCallback((payload: Record<string, unknown>) => {
-    channelRef.current?.publish(payload);
+  const sendMsg = useCallback((payload: Record<string, unknown>, qos: 0 | 1 = 0) => {
+    channelRef.current?.publish(payload, qos);
   }, []);
 
   const clearLocalCanvas = useCallback(() => {
@@ -175,17 +176,21 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
 
     const strokeId = `pad_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     currentStrokeIdRef.current = strokeId;
+    currentStrokePointsRef.current = [{ nx: pt.nx, ny: pt.ny }];
 
-    sendMsg({
-      type: 'start',
-      strokeId,
-      tool,
-      color,
-      width,
-      nx: pt.nx,
-      ny: pt.ny,
-      pressure: e.pressure || 0.5,
-    });
+    sendMsg(
+      {
+        type: 'start',
+        strokeId,
+        tool,
+        color,
+        width,
+        nx: pt.nx,
+        ny: pt.ny,
+        pressure: e.pressure || 0.5,
+      },
+      1
+    );
     drawLocalSegment(pt.x, pt.y, pt.x + 0.5, pt.y + 0.5);
   };
 
@@ -228,6 +233,7 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
     lastPointRef.current = { x: pt.x, y: pt.y };
 
     if (currentStrokeIdRef.current) {
+      currentStrokePointsRef.current.push({ nx: pt.nx, ny: pt.ny });
       sendMsg({
         type: 'move',
         strokeId: currentStrokeIdRef.current,
@@ -244,8 +250,19 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
     lastPointRef.current = null;
 
     if (currentStrokeIdRef.current) {
-      sendMsg({ type: 'end', strokeId: currentStrokeIdRef.current });
+      sendMsg(
+        {
+          type: 'end',
+          strokeId: currentStrokeIdRef.current,
+          tool,
+          color,
+          width,
+          points: currentStrokePointsRef.current,
+        },
+        1
+      );
       currentStrokeIdRef.current = null;
+      currentStrokePointsRef.current = [];
     }
   };
 

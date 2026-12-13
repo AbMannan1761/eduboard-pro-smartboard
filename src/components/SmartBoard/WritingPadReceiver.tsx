@@ -22,6 +22,7 @@ export interface RemotePadEvent {
   nx?: number;
   ny?: number;
   pressure?: number;
+  points?: { nx: number; ny: number }[];
 }
 
 interface WritingPadReceiverProps {

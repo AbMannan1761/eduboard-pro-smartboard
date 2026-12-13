@@ -109,6 +109,10 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
 }) => {
   const [pageIdx, setPageIdx] = useState(0);
   const currentPage: BoardPage = board.pages[pageIdx] || board.pages[0];
+  const boardRef = useRef<BoardProject>(board);
+  boardRef.current = board;
+  const pageIdxRef = useRef<number>(pageIdx);
+  pageIdxRef.current = pageIdx;
 
   // Tool state
   const [tool, setTool] = useState<ToolType>('pen');
@@ -224,26 +228,31 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
     return () => document.removeEventListener('fullscreenchange', onFs);
   }, []);
 
-  // Push history helper before mutating board pages
+  // Push history helper before mutating board pages (uses boardRef to prevent stale-closure overwrites!)
   const commitPages = useCallback(
     (nextPages: BoardPage[]) => {
-      setUndoStack((prev) => [...prev.slice(-29), board.pages]);
+      const latestBoard = boardRef.current;
+      setUndoStack((prev) => [...prev.slice(-29), latestBoard.pages]);
       setRedoStack([]);
-      onUpdateBoard({
-        ...board,
+      const updatedBoard: BoardProject = {
+        ...latestBoard,
         pages: nextPages,
         updatedAt: Date.now(),
-      });
+      };
+      boardRef.current = updatedBoard;
+      onUpdateBoard(updatedBoard);
     },
-    [board, onUpdateBoard]
+    [onUpdateBoard]
   );
 
   const updateCurrentPage = useCallback(
     (updater: (page: BoardPage) => BoardPage) => {
-      const nextPages = board.pages.map((p, idx) => (idx === pageIdx ? updater(p) : p));
+      const latestBoard = boardRef.current;
+      const idxNow = pageIdxRef.current;
+      const nextPages = latestBoard.pages.map((p, idx) => (idx === idxNow ? updater(p) : p));
       commitPages(nextPages);
     },
-    [board.pages, pageIdx, commitPages]
+    [commitPages]
   );
 
   const handleUndo = useCallback(() => {
@@ -1955,6 +1964,16 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
               return;
             }
             if (ev.type === 'start') {
+              // Auto-commit any previous draft stroke if 'end' hadn't arrived yet!
+              const prevDraft = activeDraftRef.current;
+              if (prevDraft && 'points' in prevDraft && prevDraft.points.length > 0) {
+                updateCurrentPage((p) =>
+                  p.elements.some((el) => el.id === prevDraft.id)
+                    ? p
+                    : { ...p, elements: [...p.elements, prevDraft] }
+                );
+              }
+
               const padTool = ev.tool === 'highlighter' ? 'highlighter' : 'pen';
               const w = ev.width || 4;
               activeDraftRef.current = {
@@ -1979,8 +1998,34 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
             if (ev.type === 'end') {
               const draft = activeDraftRef.current;
               activeDraftRef.current = null;
-              if (draft && 'points' in draft && draft.points.length > 0) {
-                updateCurrentPage((p) => ({ ...p, elements: [...p.elements, draft] }));
+
+              // Prefer the guaranteed full stroke points sent in 'end' (QoS 1) so no point is ever lost!
+              let finalStroke: StrokeElement | null = null;
+              if (ev.points && ev.points.length > 0) {
+                const padTool = ev.tool === 'highlighter' ? 'highlighter' : 'pen';
+                const w = ev.width || 4;
+                finalStroke = {
+                  id: ev.strokeId || generateId(padTool),
+                  type: padTool,
+                  points: ev.points.map((pt) => ({
+                    x: (pt.nx * rect.width - viewport.x) / viewport.scale,
+                    y: (pt.ny * rect.height - viewport.y) / viewport.scale,
+                  })),
+                  color: ev.color || color,
+                  width: padTool === 'highlighter' ? Math.max(18, w * 4) : w,
+                  opacity: padTool === 'highlighter' ? 0.35 : 1,
+                };
+              } else if (draft && 'points' in draft && draft.points.length > 0) {
+                finalStroke = draft;
+              }
+
+              if (finalStroke) {
+                const committed = finalStroke;
+                updateCurrentPage((p) =>
+                  p.elements.some((el) => el.id === committed.id)
+                    ? p
+                    : { ...p, elements: [...p.elements, committed] }
+                );
               }
             }
           }}
