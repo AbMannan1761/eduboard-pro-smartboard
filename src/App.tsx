@@ -2,15 +2,23 @@ import { useEffect, useState } from 'react';
 import { AuthScreen } from './components/AuthScreen';
 import { Dashboard } from './components/Dashboard';
 import { PhoneCamSender } from './components/PhoneCamSender';
+import { WritingPadSender } from './components/WritingPadSender';
 import { SmartBoardPanel } from './components/SmartBoard/SmartBoardPanel';
 import type { BoardProject, RecordingItem, TeacherProfile } from './types/board';
 import { generateId, getSavedUser, loadBoards, saveBoards, saveUser } from './utils/storage';
 
 export function App() {
   // Dedicated Mobile Phone Cam Companion Mode (?phonecam=eduboard-xxxx)
-  const phoneCamTarget = new URLSearchParams(window.location.search).get('phonecam');
+  const params = new URLSearchParams(window.location.search);
+  const phoneCamTarget = params.get('phonecam');
   if (phoneCamTarget) {
     return <PhoneCamSender targetPeerId={phoneCamTarget} />;
+  }
+
+  // Dedicated Wireless Tablet / Mobile Writing Pad Mode (?writingpad=eduboard-pad-xxxx)
+  const writingPadTarget = params.get('writingpad');
+  if (writingPadTarget) {
+    return <WritingPadSender targetPeerId={writingPadTarget} />;
   }
 
   const [user, setUser] = useState<TeacherProfile | null>(() => getSavedUser());

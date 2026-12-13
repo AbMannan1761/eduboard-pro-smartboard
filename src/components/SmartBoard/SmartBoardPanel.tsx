@@ -47,6 +47,7 @@ import {
   Triangle,
   Axis3d,
   Smartphone,
+  Tablet,
   Crop,
 } from 'lucide-react';
 import {
@@ -79,6 +80,7 @@ import { TeachingOverlays } from './TeachingOverlays';
 import { WebcamPiP } from './WebcamPiP';
 import { VoiceDictationBar } from './VoiceDictationBar';
 import { DocumentCameraView } from './DocumentCameraView';
+import { WritingPadReceiver, type RemotePadEvent } from './WritingPadReceiver';
 import { ImageCropModal } from './ImageCropModal';
 import { getToolCursor } from './toolCursors';
 import { exportBoardToPdf, importPdfAsPages } from '../../utils/pdfUtils';
@@ -144,6 +146,10 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
   // Document Camera (Iriun Webcam / DroidCam Notebook Visualizer)
   const [showDocCam, setShowDocCam] = useState(false);
   const [docCamMode, setDocCamMode] = useState<'floating' | 'fullboard'>('floating');
+
+  // Wireless Mobile / Tablet Writing Pad (QR Code Companion)
+  const [showWritingPad, setShowWritingPad] = useState(false);
+  const remoteHoverRef = useRef<{ x: number; y: number; time: number } | null>(null);
 
   // Bangla / English Voice-to-Text Dictation
   const [showVoiceDictation, setShowVoiceDictation] = useState(false);
@@ -376,6 +382,19 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
           if (laserTrailRef.current.length > 0) {
             laserTrailRef.current = laserTrailRef.current.filter((p) => now - p.time < 950);
             drawLaserTrail(ctx, laserTrailRef.current, now);
+          }
+
+          // Remote Tablet Stylus Hover Indicator
+          if (remoteHoverRef.current && now - remoteHoverRef.current.time < 1200) {
+            ctx.save();
+            ctx.fillStyle = 'rgba(56, 189, 248, 0.35)';
+            ctx.strokeStyle = '#38bdf8';
+            ctx.lineWidth = 2 / viewport.scale;
+            ctx.beginPath();
+            ctx.arc(remoteHoverRef.current.x, remoteHoverRef.current.y, 7 / viewport.scale, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+            ctx.restore();
           }
 
           ctx.restore();
@@ -1229,7 +1248,7 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
           {/* Document Camera (Iriun Webcam / DroidCam Notebook Visualizer) */}
           <button
             onClick={() => setShowDocCam((d) => !d)}
-            title="Document Camera (Iriun Webcam / DroidCam খাতার ক্যামেরা)"
+            title="Document Camera (Phone QR / USB খাতার ক্যামেরা)"
             className={`p-2 rounded-xl transition cursor-pointer ${
               showDocCam
                 ? 'bg-emerald-600 text-white'
@@ -1237,6 +1256,19 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
             }`}
           >
             <Smartphone className="w-4 h-4" />
+          </button>
+
+          {/* Wireless Tablet / Mobile Writing Pad (QR Code) */}
+          <button
+            onClick={() => setShowWritingPad((w) => !w)}
+            title="Use Mobile / Tablet as Writing Pad (QR Code রাইটিং প্যাড)"
+            className={`p-2 rounded-xl transition cursor-pointer ${
+              showWritingPad
+                ? 'bg-indigo-600 text-white'
+                : 'text-slate-300 hover:text-white hover:bg-slate-800'
+            }`}
+          >
+            <Tablet className="w-4 h-4" />
           </button>
 
           <div className="hidden md:block h-5 w-px bg-slate-700 mx-0.5" />
@@ -1883,6 +1915,75 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
             img.src = dataUrl;
           }}
           onClose={() => setShowDocCam(false)}
+        />
+      )}
+
+      {/* Wireless Tablet / Mobile Writing Pad Receiver */}
+      {showWritingPad && (
+        <WritingPadReceiver
+          onClose={() => setShowWritingPad(false)}
+          onPadEvent={(ev: RemotePadEvent) => {
+            if (ev.type === 'undo') {
+              handleUndo();
+              return;
+            }
+            if (ev.type === 'prevPage') {
+              setPageIdx((i) => Math.max(0, i - 1));
+              return;
+            }
+            if (ev.type === 'nextPage') {
+              setPageIdx((i) => Math.min(board.pages.length - 1, i + 1));
+              return;
+            }
+
+            const canvas = canvasRef.current;
+            if (!canvas) return;
+            const rect = canvas.getBoundingClientRect();
+            const wx = ((ev.nx ?? 0) * rect.width - viewport.x) / viewport.scale;
+            const wy = ((ev.ny ?? 0) * rect.height - viewport.y) / viewport.scale;
+
+            if (ev.type === 'hover') {
+              remoteHoverRef.current = { x: wx, y: wy, time: performance.now() };
+              return;
+            }
+            if (ev.type === 'laser') {
+              laserTrailRef.current.push({ x: wx, y: wy, time: performance.now() });
+              return;
+            }
+            if (ev.type === 'erase') {
+              eraseAtPoint(wx, wy);
+              return;
+            }
+            if (ev.type === 'start') {
+              const padTool = ev.tool === 'highlighter' ? 'highlighter' : 'pen';
+              const w = ev.width || 4;
+              activeDraftRef.current = {
+                id: ev.strokeId || generateId(padTool),
+                type: padTool,
+                points: [{ x: wx, y: wy, pressure: ev.pressure || 0.5 }],
+                color: ev.color || color,
+                width: padTool === 'highlighter' ? Math.max(18, w * 4) : w,
+                opacity: padTool === 'highlighter' ? 0.35 : 1,
+              };
+              remoteHoverRef.current = { x: wx, y: wy, time: performance.now() };
+              return;
+            }
+            if (ev.type === 'move') {
+              const draft = activeDraftRef.current;
+              if (draft && 'points' in draft) {
+                draft.points.push({ x: wx, y: wy, pressure: ev.pressure || 0.5 });
+              }
+              remoteHoverRef.current = { x: wx, y: wy, time: performance.now() };
+              return;
+            }
+            if (ev.type === 'end') {
+              const draft = activeDraftRef.current;
+              activeDraftRef.current = null;
+              if (draft && 'points' in draft && draft.points.length > 0) {
+                updateCurrentPage((p) => ({ ...p, elements: [...p.elements, draft] }));
+              }
+            }
+          }}
         />
       )}
 
