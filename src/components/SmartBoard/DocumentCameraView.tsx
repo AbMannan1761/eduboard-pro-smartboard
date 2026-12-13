@@ -17,6 +17,7 @@ import {
   Check,
   Wifi,
   Usb,
+  AlertCircle,
 } from 'lucide-react';
 
 interface DocumentCameraViewProps {
@@ -26,14 +27,22 @@ interface DocumentCameraViewProps {
   onClose: () => void;
 }
 
-function getOrCreatePeerId(): string {
-  const key = 'eduboard_phonecam_peer_id';
-  const existing = sessionStorage.getItem(key);
-  if (existing) return existing;
-  const code = Math.floor(1000 + Math.random() * 9000);
-  const id = `eduboard-${code}`;
-  sessionStorage.setItem(key, id);
-  return id;
+const PEER_CONFIG = {
+  debug: 0,
+  config: {
+    iceServers: [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+      { urls: 'stun:stun2.l.google.com:19302' },
+      { urls: 'stun:stun3.l.google.com:19302' },
+      { urls: 'stun:stun4.l.google.com:19302' },
+    ],
+  },
+};
+
+function createFreshPeerId(): string {
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `eduboard-${rand}`;
 }
 
 export const DocumentCameraView: React.FC<DocumentCameraViewProps> = ({
@@ -47,9 +56,11 @@ export const DocumentCameraView: React.FC<DocumentCameraViewProps> = ({
   const peerRef = useRef<Peer | null>(null);
 
   const [sourceType, setSourceType] = useState<'qr' | 'local'>('qr');
-  const [peerId] = useState<string>(() => getOrCreatePeerId());
+  const [peerId, setPeerId] = useState<string>(() => createFreshPeerId());
+  const [peerReady, setPeerReady] = useState<boolean>(false);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [phoneConnected, setPhoneConnected] = useState<boolean>(false);
+  const [fallbackFrame, setFallbackFrame] = useState<string | null>(null);
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
 
   // Local / USB camera states
@@ -59,6 +70,9 @@ export const DocumentCameraView: React.FC<DocumentCameraViewProps> = ({
   // Shared visualizer controls
   const [rotation, setRotation] = useState<number>(0);
   const [frozen, setFrozen] = useState<boolean>(false);
+  const frozenRef = useRef(false);
+  frozenRef.current = frozen;
+
   const [paperBoost, setPaperBoost] = useState<boolean>(false);
   const [large, setLarge] = useState<boolean>(false);
   const [pos, setPos] = useState({ x: 24, y: 84 });
@@ -66,7 +80,7 @@ export const DocumentCameraView: React.FC<DocumentCameraViewProps> = ({
 
   const shareUrl = `${window.location.origin}${window.location.pathname}?phonecam=${peerId}`;
 
-  // Generate QR code for Phone Cam companion URL
+  // Generate QR code whenever peerId changes
   useEffect(() => {
     QRCode.toDataURL(shareUrl, {
       width: 220,
@@ -77,7 +91,7 @@ export const DocumentCameraView: React.FC<DocumentCameraViewProps> = ({
       .catch(() => {});
   }, [shareUrl]);
 
-  // Attach remote stream to video element whenever mode or connection changes
+  // Keep video element synced with remote stream whenever mode or connection changes
   useEffect(() => {
     if (sourceType === 'qr' && phoneConnected && remoteStreamRef.current && videoRef.current) {
       videoRef.current.srcObject = remoteStreamRef.current;
@@ -91,16 +105,27 @@ export const DocumentCameraView: React.FC<DocumentCameraViewProps> = ({
 
     let cancelled = false;
     setError(null);
+    setPeerReady(false);
     setPhoneConnected(false);
+    setFallbackFrame(null);
 
-    const peer = new Peer(peerId, { debug: 0 });
+    const peer = new Peer(peerId, PEER_CONFIG);
     peerRef.current = peer;
 
+    peer.on('open', () => {
+      if (!cancelled) {
+        setPeerReady(true);
+        setError(null);
+      }
+    });
+
+    // 1. Primary: WebRTC HD Video Stream
     peer.on('call', (call) => {
-      call.answer(); // One-way receive from phone
+      call.answer(); // Receive-only
       call.on('stream', (remoteStream) => {
         if (cancelled) return;
         remoteStreamRef.current = remoteStream;
+        setFallbackFrame(null);
         setPhoneConnected(true);
         setError(null);
         if (videoRef.current) {
@@ -117,10 +142,35 @@ export const DocumentCameraView: React.FC<DocumentCameraViewProps> = ({
       });
     });
 
+    // 2. Fallback & Handshake: PeerJS DataConnection (works even if video stream is blocked)
+    peer.on('connection', (conn) => {
+      conn.on('open', () => {
+        conn.send({ type: 'ready' });
+      });
+      conn.on('data', (raw) => {
+        if (cancelled || frozenRef.current) return;
+        const msg = raw as { type?: string; data?: string };
+        if (msg?.type === 'frame' && typeof msg.data === 'string') {
+          setPhoneConnected(true);
+          setFallbackFrame(msg.data);
+          setError(null);
+        }
+      });
+      conn.on('close', () => {
+        if (!cancelled && !remoteStreamRef.current) {
+          setPhoneConnected(false);
+          setFallbackFrame(null);
+        }
+      });
+    });
+
     peer.on('error', (err) => {
       console.error('PeerJS receiver error:', err);
-      if (!cancelled) {
-        setError('সিগন্যালিং সার্ভারের সাথে কানেক্ট হতে সমস্যা হচ্ছে। ইন্টারনেট চেক করে আবার চেষ্টা করুন।');
+      if (cancelled) return;
+      if (err.type === 'unavailable-id') {
+        setPeerId(createFreshPeerId());
+      } else {
+        setError(`কানেকশন এরর (${err.type})। ইন্টারনেট চেক করে Refresh দিন।`);
       }
     });
 
@@ -191,7 +241,7 @@ export const DocumentCameraView: React.FC<DocumentCameraViewProps> = ({
       })
       .catch(() => {
         if (!cancelled) {
-          setError('লোকাল বা USB ক্যামেরা পাওয়া যায়নি।');
+          setError('লোকাল বা USB ক্যামেরা পাওয়া যায়নি। ক্যামেরা কানেক্ট করে Allow দিন।');
         }
       });
 
@@ -203,6 +253,10 @@ export const DocumentCameraView: React.FC<DocumentCameraViewProps> = ({
 
   const toggleFreeze = () => {
     const v = videoRef.current;
+    if (fallbackFrame) {
+      setFrozen((f) => !f);
+      return;
+    }
     if (!v) return;
     if (frozen) {
       v.play().catch(() => {});
@@ -214,6 +268,10 @@ export const DocumentCameraView: React.FC<DocumentCameraViewProps> = ({
   };
 
   const handleCapture = () => {
+    if (fallbackFrame) {
+      onCaptureToSlide(fallbackFrame);
+      return;
+    }
     const v = videoRef.current;
     if (!v || v.videoWidth === 0) return;
     const isSideways = rotation === 90 || rotation === 270;
@@ -272,7 +330,7 @@ export const DocumentCameraView: React.FC<DocumentCameraViewProps> = ({
       onPointerDown={(e) => e.stopPropagation()}
       className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-2 bg-slate-900/95 border-b border-slate-700/80 text-white"
     >
-      {/* Source Switcher: Phone QR Cam vs Local/USB Cam */}
+      {/* Source Switcher */}
       <div className="flex items-center gap-1.5">
         <div className="flex p-0.5 rounded-lg bg-slate-800 border border-slate-700 text-[11px] font-semibold">
           <button
@@ -353,7 +411,7 @@ export const DocumentCameraView: React.FC<DocumentCameraViewProps> = ({
 
             <button
               onClick={toggleFreeze}
-              title={frozen ? 'Unfreeze Live Feed' : 'Freeze Frame (খাতা ফ্রিজ করুন)'}
+              title={frozen ? 'Unfreeze Live Feed' : 'Freeze Frame'}
               className={`p-1.5 rounded-lg transition cursor-pointer ${
                 frozen
                   ? 'bg-sky-500 text-slate-950'
@@ -417,48 +475,109 @@ export const DocumentCameraView: React.FC<DocumentCameraViewProps> = ({
   const QRPairingPanel = (
     <div
       onPointerDown={(e) => e.stopPropagation()}
-      className="w-full h-full flex flex-col items-center justify-center p-4 text-center bg-slate-950 space-y-3 overflow-y-auto"
+      className="w-full h-full flex flex-col items-center justify-center p-4 text-center bg-slate-950 space-y-2.5 overflow-y-auto"
     >
       <div className="flex items-center gap-1.5 text-emerald-400 text-xs font-bold">
         <Smartphone className="w-4 h-4" />
-        <span>EduBoard Phone Cam — কোনো থার্ড-পার্টি অ্যাপ লাগবে না!</span>
+        <span>EduBoard Phone Cam — QR স্ক্যান করে কানেক্ট করুন</span>
       </div>
 
-      {qrDataUrl ? (
-        <div className="p-2.5 rounded-2xl bg-white shadow-xl">
+      {error ? (
+        <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/40 text-xs text-rose-200 space-y-2 max-w-xs">
+          <div className="flex items-center justify-center gap-1.5 font-semibold">
+            <AlertCircle className="w-4 h-4" />
+            <span>{error}</span>
+          </div>
+          <button
+            onClick={() => setPeerId(createFreshPeerId())}
+            className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            নতুন QR তৈরি করুন
+          </button>
+        </div>
+      ) : qrDataUrl ? (
+        <div className="p-2 rounded-2xl bg-white shadow-xl">
           <img src={qrDataUrl} alt="Scan with Phone Camera" className="w-36 h-36 block" />
         </div>
       ) : (
         <div className="w-36 h-36 rounded-2xl bg-slate-800 animate-pulse" />
       )}
 
-      <div className="space-y-1 max-w-xs">
+      <div className="space-y-0.5 max-w-xs">
         <p className="text-xs text-slate-200 font-medium">
-          ১. ফোনের ক্যামেরা দিয়ে এই QR কোড স্ক্যান করুন
+          ১. ফোনের ক্যামেরা দিয়ে QR স্ক্যান করে লিংক খুলুন
         </p>
         <p className="text-[11px] text-slate-400">
-          ২. ফোনে লিংক ওপেন করে Camera Allow করলেই খাতা অটো লাইভ হয়ে যাবে!
+          ২. ফোনে Camera Allow দিলেই খাতা লাইভ চলে আসবে!
         </p>
       </div>
 
       <div className="flex items-center gap-2">
-        <span className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 font-mono text-[11px] text-indigo-300 flex items-center gap-1.5">
-          <Wifi className="w-3 h-3 animate-pulse text-emerald-400" />
-          Waiting... ({peerId})
+        <span
+          className={`px-2.5 py-1 rounded-lg border font-mono text-[11px] flex items-center gap-1.5 ${
+            peerReady
+              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+              : 'bg-slate-900 border-slate-700 text-amber-300'
+          }`}
+        >
+          <Wifi className={`w-3 h-3 ${peerReady ? 'text-emerald-400' : 'animate-pulse'}`} />
+          {peerReady ? `Ready (${peerId})` : 'Connecting server...'}
         </span>
         <button
           onClick={copyLink}
           className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium flex items-center gap-1 cursor-pointer"
         >
           {copiedLink ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-          {copiedLink ? 'Copied!' : 'Copy Link'}
+          {copiedLink ? 'Copied!' : 'Copy'}
         </button>
       </div>
 
       {window.location.hostname === 'localhost' && (
         <p className="text-[10px] text-amber-300/90 max-w-xs">
-          টিপস: ফোন থেকে কানেক্ট করতে আপনার লাইভ লিংক (Vercel / GitHub Pages) ওপেন করে QR স্ক্যান করুন!
+          টিপস: ফোন থেকে কানেক্ট করতে GitHub Pages লিংক ওপেন করে QR স্ক্যান করুন!
         </p>
+      )}
+    </div>
+  );
+
+  // Always keep <video> mounted when in live feed mode (or hidden behind QR) so videoRef is never null!
+  const LiveFeedContent = (
+    <div className="relative w-full h-full bg-black flex items-center justify-center overflow-hidden">
+      <video
+        ref={videoRef}
+        autoPlay
+        muted
+        playsInline
+        style={videoFilterStyle}
+        className={`w-full h-full object-contain transition-transform duration-200 ${
+          fallbackFrame || !hasLiveFeed ? 'hidden' : 'block'
+        }`}
+      />
+
+      {fallbackFrame && hasLiveFeed && (
+        <img
+          src={fallbackFrame}
+          alt="Live Phone Notebook Feed"
+          style={videoFilterStyle}
+          className="w-full h-full object-contain transition-transform duration-200"
+        />
+      )}
+
+      {sourceType === 'qr' && !phoneConnected && (
+        <div className="absolute inset-0">{QRPairingPanel}</div>
+      )}
+
+      {sourceType === 'local' && error && (
+        <div className="absolute inset-0 flex items-center justify-center p-4 text-center bg-slate-950">
+          <p className="text-xs text-rose-300 leading-relaxed max-w-xs">{error}</p>
+        </div>
+      )}
+
+      {frozen && hasLiveFeed && (
+        <div className="absolute top-2 left-2 px-2.5 py-1 rounded-full bg-sky-500/90 text-slate-950 text-[10px] font-bold">
+          FROZEN
+        </div>
       )}
     </div>
   );
@@ -468,23 +587,9 @@ export const DocumentCameraView: React.FC<DocumentCameraViewProps> = ({
     return (
       <>
         <div className="fixed inset-0 z-0 bg-black flex items-center justify-center overflow-hidden pointer-events-none">
-          {sourceType === 'qr' && !phoneConnected ? (
-            <div className="pointer-events-auto rounded-2xl overflow-hidden border border-slate-700 max-w-md">
-              {QRPairingPanel}
-            </div>
-          ) : error ? (
-            <div className="p-6 rounded-2xl bg-slate-900/90 border border-slate-700 text-center max-w-md text-slate-200 text-sm">
-              {error}
-            </div>
-          ) : (
-            <video
-              ref={videoRef}
-              muted
-              playsInline
-              style={videoFilterStyle}
-              className="w-full h-full object-contain transition-transform duration-200"
-            />
-          )}
+          <div className={`w-full h-full ${!hasLiveFeed ? 'pointer-events-auto' : ''}`}>
+            {LiveFeedContent}
+          </div>
         </div>
 
         <div className="fixed top-20 left-4 z-40 rounded-2xl overflow-hidden border border-emerald-500/50 shadow-2xl">
@@ -500,34 +605,11 @@ export const DocumentCameraView: React.FC<DocumentCameraViewProps> = ({
       onPointerDown={handleDragStart}
       style={{ left: pos.x, top: pos.y }}
       className={`fixed z-35 rounded-2xl overflow-hidden bg-slate-950 border-2 border-emerald-500/70 shadow-2xl shadow-black/70 cursor-move select-none flex flex-col transition-all duration-200 ${
-        large ? 'w-[640px] h-[460px]' : 'w-[430px] h-[360px]'
+        large ? 'w-[640px] h-[460px]' : 'w-[430px] h-[380px]'
       } max-w-[92vw]`}
     >
       {ControlsBar}
-
-      <div className="relative flex-1 bg-black flex items-center justify-center overflow-hidden">
-        {sourceType === 'qr' && !phoneConnected ? (
-          QRPairingPanel
-        ) : error ? (
-          <div className="p-4 text-center space-y-2 max-w-xs">
-            <p className="text-xs text-rose-300 leading-relaxed">{error}</p>
-          </div>
-        ) : (
-          <video
-            ref={videoRef}
-            muted
-            playsInline
-            style={videoFilterStyle}
-            className="w-full h-full object-contain transition-transform duration-200"
-          />
-        )}
-
-        {frozen && hasLiveFeed && (
-          <div className="absolute top-2 left-2 px-2.5 py-1 rounded-full bg-sky-500/90 text-slate-950 text-[10px] font-bold">
-            FROZEN
-          </div>
-        )}
-      </div>
+      <div className="flex-1 min-h-0">{LiveFeedContent}</div>
     </div>
   );
 };

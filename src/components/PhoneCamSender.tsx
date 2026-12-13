@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import Peer, { type MediaConnection } from 'peerjs';
+import Peer, { type DataConnection, type MediaConnection } from 'peerjs';
 import {
   Camera,
   RefreshCw,
@@ -15,24 +15,57 @@ interface PhoneCamSenderProps {
   targetPeerId: string;
 }
 
+const PEER_CONFIG = {
+  debug: 0,
+  config: {
+    iceServers: [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+      { urls: 'stun:stun2.l.google.com:19302' },
+      { urls: 'stun:stun3.l.google.com:19302' },
+      { urls: 'stun:stun4.l.google.com:19302' },
+    ],
+  },
+};
+
 export const PhoneCamSender: React.FC<PhoneCamSenderProps> = ({ targetPeerId }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const peerRef = useRef<Peer | null>(null);
   const callRef = useRef<MediaConnection | null>(null);
+  const connRef = useRef<DataConnection | null>(null);
+  const frameIntervalRef = useRef<number | null>(null);
+  const mediaConnectedRef = useRef<boolean>(false);
 
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [torchOn, setTorchOn] = useState(false);
   const [status, setStatus] = useState<'starting' | 'connecting' | 'connected' | 'error'>('starting');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const stopFrameLoop = () => {
+    if (frameIntervalRef.current !== null) {
+      window.clearInterval(frameIntervalRef.current);
+      frameIntervalRef.current = null;
+    }
+  };
+
   const cleanup = useCallback(() => {
+    stopFrameLoop();
+    mediaConnectedRef.current = false;
+
     try {
       callRef.current?.close();
     } catch {
       // ignore
     }
     callRef.current = null;
+
+    try {
+      connRef.current?.close();
+    } catch {
+      // ignore
+    }
+    connRef.current = null;
 
     try {
       peerRef.current?.destroy();
@@ -46,6 +79,34 @@ export const PhoneCamSender: React.FC<PhoneCamSenderProps> = ({ targetPeerId }) 
       streamRef.current = null;
     }
   }, []);
+
+  const startDataFrameFallback = (conn: DataConnection) => {
+    stopFrameLoop();
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    frameIntervalRef.current = window.setInterval(() => {
+      if (mediaConnectedRef.current || !conn.open) {
+        if (mediaConnectedRef.current) stopFrameLoop();
+        return;
+      }
+      const v = videoRef.current;
+      if (!v || v.videoWidth === 0) return;
+
+      const targetW = 720;
+      const scale = targetW / v.videoWidth;
+      canvas.width = targetW;
+      canvas.height = Math.round(v.videoHeight * scale);
+      ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.65);
+      try {
+        conn.send({ type: 'frame', data: dataUrl });
+      } catch {
+        // ignore transient send errors
+      }
+    }, 110); // ~9 FPS crisp fallback
+  };
 
   const startCameraAndCall = useCallback(
     async (mode: 'environment' | 'user') => {
@@ -71,50 +132,59 @@ export const PhoneCamSender: React.FC<PhoneCamSenderProps> = ({ targetPeerId }) 
           videoRef.current.play().catch(() => {});
         }
 
-        // Request screen wake lock so phone doesn't turn off on the stand
+        // Keep screen awake on the notebook stand
         try {
           const nav = navigator as unknown as {
             wakeLock?: { request: (type: 'screen') => Promise<unknown> };
           };
           await nav.wakeLock?.request('screen');
         } catch {
-          // ignore if unsupported
+          // ignore
         }
 
         setStatus('connecting');
 
-        const peer = new Peer({
-          debug: 0,
-        });
+        const peer = new Peer(PEER_CONFIG);
         peerRef.current = peer;
 
         peer.on('open', () => {
+          // 1. Primary HD WebRTC Video Call
           const call = peer.call(targetPeerId, stream);
           callRef.current = call;
 
-          // PeerJS one-way video send: mark connected once peer connection opens
-          const checkIce = () => {
-            const pc = call.peerConnection;
-            if (!pc) return;
+          const pc = call.peerConnection;
+          if (pc) {
             pc.addEventListener('connectionstatechange', () => {
               if (pc.connectionState === 'connected') {
+                mediaConnectedRef.current = true;
+                stopFrameLoop();
                 setStatus('connected');
-              } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
-                setStatus('error');
-                setErrorMsg('কানেকশন বিচ্ছিন্ন হয়েছে। Reconnect বাটনে ট্যাপ করুন।');
+                setErrorMsg(null);
               }
             });
-          };
+          }
 
-          checkIce();
-          // Also mark connected shortly after call initiation if ICE is already open
-          window.setTimeout(() => {
-            setStatus((prev) => (prev === 'connecting' ? 'connected' : prev));
-          }, 1800);
+          // 2. DataChannel Handshake + Automatic Safe Fallback
+          const conn = peer.connect(targetPeerId, { reliable: false });
+          connRef.current = conn;
 
-          call.on('close', () => {
-            setStatus('error');
-            setErrorMsg('ল্যাপটপের সেশন বন্ধ হয়েছে।');
+          conn.on('open', () => {
+            setStatus('connected');
+            setErrorMsg(null);
+            // If WebRTC video hasn't connected within 2.5s, auto-stream crisp frames!
+            window.setTimeout(() => {
+              if (!mediaConnectedRef.current && conn.open) {
+                startDataFrameFallback(conn);
+              }
+            }, 2500);
+          });
+
+          conn.on('close', () => {
+            if (!mediaConnectedRef.current) {
+              stopFrameLoop();
+              setStatus('error');
+              setErrorMsg('ল্যাপটপের সাথে কানেকশন বিচ্ছিন্ন হয়েছে। Reconnect দিন।');
+            }
           });
         });
 
@@ -122,14 +192,14 @@ export const PhoneCamSender: React.FC<PhoneCamSenderProps> = ({ targetPeerId }) 
           console.error('PeerJS sender error:', err);
           setStatus('error');
           setErrorMsg(
-            'ল্যাপটপের সাথে কানেক্ট করা যায়নি। ল্যাপটপে Document Camera (Phone QR) খোলা আছে কিনা দেখুন।'
+            `কানেক্ট হয়নি (${err.type})। ল্যাপটপে Document Camera (Phone QR) খোলা আছে কিনা দেখুন এবং একই Wi-Fi ব্যবহার করুন।`
           );
         });
       } catch (err) {
         console.error(err);
         setStatus('error');
         setErrorMsg(
-          'ফোনের ক্যামেরা চালু করা যায়নি। ব্রাউজার থেকে Camera Permission Allow করুন (HTTPS আবশ্যক)।'
+          'ফোনের ক্যামেরা চালু করা যায়নি। ব্রাউজার থেকে Camera Permission Allow করুন।'
         );
       }
     },
@@ -151,7 +221,7 @@ export const PhoneCamSender: React.FC<PhoneCamSenderProps> = ({ targetPeerId }) 
       });
       setTorchOn(next);
     } catch {
-      // Torch not supported on this device/browser
+      // Torch not supported
     }
   };
 
@@ -201,6 +271,7 @@ export const PhoneCamSender: React.FC<PhoneCamSenderProps> = ({ targetPeerId }) 
       <main className="flex-1 relative bg-black flex items-center justify-center overflow-hidden">
         <video
           ref={videoRef}
+          autoPlay
           muted
           playsInline
           className="w-full h-full object-cover"
