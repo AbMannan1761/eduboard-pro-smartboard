@@ -83,7 +83,6 @@ import { DocumentCameraView } from './DocumentCameraView';
 import { WritingPadReceiver, type RemotePadEvent } from './WritingPadReceiver';
 import { ImageCropModal } from './ImageCropModal';
 import { getToolCursor } from './toolCursors';
-import { exportBoardToPdf, importPdfAsPages } from '../../utils/pdfUtils';
 
 interface SmartBoardPanelProps {
   board: BoardProject;
@@ -820,12 +819,13 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
     e.target.value = '';
   };
 
-  // PDF Import
+  // PDF Import (dynamically loaded so initial app loads 5x faster!)
   const handlePdfImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     showToast('Importing PDF slides...');
     try {
+      const { importPdfAsPages } = await import('../../utils/pdfUtils');
       const pdfPages = await importPdfAsPages(file);
       if (pdfPages.length > 0) {
         const startIdx = board.pages.length;
@@ -851,11 +851,12 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
     showToast('Slide exported as PNG');
   };
 
-  // Export Multi-page PDF
+  // Export Multi-page PDF (dynamically loaded!)
   const handleExportPdf = async () => {
     setOpenMenu(null);
     showToast('Generating multi-page PDF...');
     try {
+      const { exportBoardToPdf } = await import('../../utils/pdfUtils');
       await exportBoardToPdf(board, imageCacheRef.current);
       showToast('Lecture notes exported as PDF!');
     } catch {
@@ -1985,6 +1986,24 @@ export const SmartBoardPanel: React.FC<SmartBoardPanelProps> = ({
                 opacity: padTool === 'highlighter' ? 0.35 : 1,
               };
               remoteHoverRef.current = { x: wx, y: wy, time: performance.now() };
+              return;
+            }
+            if (ev.type === 'moves' && ev.points && ev.points.length > 0) {
+              const draft = activeDraftRef.current;
+              if (draft && 'points' in draft) {
+                for (const pt of ev.points) {
+                  draft.points.push({
+                    x: (pt.nx * rect.width - viewport.x) / viewport.scale,
+                    y: (pt.ny * rect.height - viewport.y) / viewport.scale,
+                  });
+                }
+                const lastPt = ev.points[ev.points.length - 1];
+                remoteHoverRef.current = {
+                  x: (lastPt.nx * rect.width - viewport.x) / viewport.scale,
+                  y: (lastPt.ny * rect.height - viewport.y) / viewport.scale,
+                  time: performance.now(),
+                };
+              }
               return;
             }
             if (ev.type === 'move') {

@@ -30,6 +30,8 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
   const isDrawingRef = useRef(false);
   const currentStrokeIdRef = useRef<string | null>(null);
   const currentStrokePointsRef = useRef<{ nx: number; ny: number }[]>([]);
+  const pendingBatchRef = useRef<{ nx: number; ny: number }[]>([]);
+  const batchTimerRef = useRef<number | null>(null);
   const lastPointRef = useRef<{ x: number; y: number } | null>(null);
   const lastSendTimeRef = useRef<number>(0);
 
@@ -43,6 +45,22 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
   const sendMsg = useCallback((payload: Record<string, unknown>, qos: 0 | 1 = 0) => {
     channelRef.current?.publish(payload, qos);
   }, []);
+
+  const flushMoveBatch = useCallback(() => {
+    if (batchTimerRef.current !== null) {
+      window.clearTimeout(batchTimerRef.current);
+      batchTimerRef.current = null;
+    }
+    if (pendingBatchRef.current.length > 0 && currentStrokeIdRef.current) {
+      const pts = pendingBatchRef.current;
+      pendingBatchRef.current = [];
+      sendMsg({
+        type: 'moves',
+        strokeId: currentStrokeIdRef.current,
+        points: pts,
+      });
+    }
+  }, [sendMsg]);
 
   const clearLocalCanvas = useCallback(() => {
     const canvas = canvasRef.current;
@@ -58,61 +76,11 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
     setStatus('connecting');
     setErrorMsg(null);
 
-    const isUsbDirect = new URLSearchParams(window.location.search).get('usb') === '1';
-
-    if (isUsbDirect) {
-      const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${wsProto}//${window.location.host}/?role=client`);
-      const usbChannel: RelayChannel = {
-        publish(payload) {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify(payload));
-          }
-        },
-        close() {
-          try {
-            ws.close();
-          } catch {
-            // ignore
-          }
-        },
-      };
-
-      ws.onopen = () => {
-        usbChannel.publish({ type: 'hello' });
-        setStatus('connected');
-        setErrorMsg(null);
-      };
-      ws.onmessage = (ev) => {
-        try {
-          const data = JSON.parse(String(ev.data)) as { type?: string };
-          if (data.type === 'ack' || data.type === 'pong') {
-            setStatus('connected');
-            setErrorMsg(null);
-          }
-        } catch {
-          // ignore
-        }
-      };
-      ws.onerror = () => {
-        setStatus('error');
-        setErrorMsg('USB Bridge কানেকশন পাওয়া যায়নি। ল্যাপটপে start-usb-pad.bat চালু আছে কিনা দেখুন।');
-      };
-      ws.onclose = () => {
-        setStatus('error');
-        setErrorMsg('USB কানেকশন বিচ্ছিন্ন হয়েছে। Reconnect ট্যাপ করুন।');
-      };
-
-      channelRef.current = usbChannel;
-      return;
-    }
-
     const channel = openRelayChannel({
       roomId: targetPeerId,
       role: 'client',
       onConnect: () => {
-        // Send handshake immediately; even if laptop answers ack or we already subscribed, mark connected!
-        channel.publish({ type: 'hello' });
+        channel.publish({ type: 'hello' }, 1);
         setStatus('connected');
         setErrorMsg(null);
       },
@@ -134,7 +102,6 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
   useEffect(() => {
     connectToBoard();
 
-    // Periodic heartbeat so laptop knows tablet is still live
     const hb = window.setInterval(() => {
       channelRef.current?.publish({ type: 'ping' });
     }, 5000);
@@ -150,6 +117,7 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
 
     return () => {
       window.clearInterval(hb);
+      if (batchTimerRef.current !== null) window.clearTimeout(batchTimerRef.current);
       channelRef.current?.close();
     };
   }, [connectToBoard]);
@@ -226,6 +194,7 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
     const strokeId = `pad_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     currentStrokeIdRef.current = strokeId;
     currentStrokePointsRef.current = [{ nx: pt.nx, ny: pt.ny }];
+    pendingBatchRef.current = [];
 
     sendMsg(
       {
@@ -282,14 +251,14 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
     lastPointRef.current = { x: pt.x, y: pt.y };
 
     if (currentStrokeIdRef.current) {
-      currentStrokePointsRef.current.push({ nx: pt.nx, ny: pt.ny });
-      sendMsg({
-        type: 'move',
-        strokeId: currentStrokeIdRef.current,
-        nx: pt.nx,
-        ny: pt.ny,
-        pressure: e.pressure || 0.5,
-      });
+      const p = { nx: pt.nx, ny: pt.ny };
+      currentStrokePointsRef.current.push(p);
+      pendingBatchRef.current.push(p);
+
+      // Batch stroke points every 20ms (~50Hz) for ultra-smooth low-latency streaming!
+      if (batchTimerRef.current === null) {
+        batchTimerRef.current = window.setTimeout(flushMoveBatch, 20);
+      }
     }
   };
 
@@ -297,6 +266,7 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
     if (!isDrawingRef.current) return;
     isDrawingRef.current = false;
     lastPointRef.current = null;
+    flushMoveBatch();
 
     if (currentStrokeIdRef.current) {
       sendMsg(
@@ -331,7 +301,7 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
         <div className="flex items-center gap-1">
           <button
             onClick={() => {
-              sendMsg({ type: 'prevPage' });
+              sendMsg({ type: 'prevPage' }, 1);
               clearLocalCanvas();
             }}
             title="Previous Slide"
@@ -341,7 +311,7 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
           </button>
           <button
             onClick={() => {
-              sendMsg({ type: 'nextPage' });
+              sendMsg({ type: 'nextPage' }, 1);
               clearLocalCanvas();
             }}
             title="Next Slide"
@@ -350,7 +320,7 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
             <ChevronRight className="w-4 h-4" />
           </button>
           <button
-            onClick={() => sendMsg({ type: 'undo' })}
+            onClick={() => sendMsg({ type: 'undo' }, 1)}
             title="Undo on Board"
             className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
           >
@@ -408,7 +378,7 @@ export const WritingPadSender: React.FC<WritingPadSenderProps> = ({ targetPeerId
         <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 text-[11px] text-slate-400 font-medium whitespace-nowrap">
           {status === 'connected'
             ? '🟢 কানেক্টেড! এখানে পেন দিয়ে লিখুন — ল্যাপটপে লাইভ উঠবে ✍️'
-            : 'ল্যাপটপের সাথে কানেক্ট হচ্ছে...'}
+            : 'ক্লাউড সার্ভারের সাথে কানেক্ট হচ্ছে...'}
         </div>
 
         <canvas

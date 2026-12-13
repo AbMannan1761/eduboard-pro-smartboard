@@ -1,24 +1,50 @@
-import { useEffect, useState } from 'react';
+import { Suspense, lazy, useEffect, useState } from 'react';
 import { AuthScreen } from './components/AuthScreen';
-import { Dashboard } from './components/Dashboard';
-import { PhoneCamSender } from './components/PhoneCamSender';
-import { WritingPadSender } from './components/WritingPadSender';
-import { SmartBoardPanel } from './components/SmartBoard/SmartBoardPanel';
 import type { BoardProject, RecordingItem, TeacherProfile } from './types/board';
 import { generateId, getSavedUser, loadBoards, saveBoards, saveUser } from './utils/storage';
 
+// Code-split heavy modules so Tablet Writing Pad, Phone Cam, Dashboard, and SmartBoard load super fast!
+const Dashboard = lazy(() =>
+  import('./components/Dashboard').then((m) => ({ default: m.Dashboard }))
+);
+const SmartBoardPanel = lazy(() =>
+  import('./components/SmartBoard/SmartBoardPanel').then((m) => ({ default: m.SmartBoardPanel }))
+);
+const PhoneCamSender = lazy(() =>
+  import('./components/PhoneCamSender').then((m) => ({ default: m.PhoneCamSender }))
+);
+const WritingPadSender = lazy(() =>
+  import('./components/WritingPadSender').then((m) => ({ default: m.WritingPadSender }))
+);
+
+const LoadingFallback = () => (
+  <div className="min-h-screen bg-slate-950 text-slate-300 flex flex-col items-center justify-center gap-3">
+    <div className="w-9 h-9 rounded-full border-2 border-indigo-500 border-t-transparent animate-spin" />
+    <span className="text-xs font-medium text-slate-400">Loading EduBoard Pro...</span>
+  </div>
+);
+
 export function App() {
-  // Dedicated Mobile Phone Cam Companion Mode (?phonecam=eduboard-xxxx)
   const params = new URLSearchParams(window.location.search);
+
+  // Dedicated Mobile Phone Cam Companion Mode (?phonecam=...)
   const phoneCamTarget = params.get('phonecam');
   if (phoneCamTarget) {
-    return <PhoneCamSender targetPeerId={phoneCamTarget} />;
+    return (
+      <Suspense fallback={<LoadingFallback />}>
+        <PhoneCamSender targetPeerId={phoneCamTarget} />
+      </Suspense>
+    );
   }
 
-  // Dedicated Wireless Tablet / Mobile Writing Pad Mode (?writingpad=eduboard-pad-xxxx)
+  // Dedicated Cloud Tablet / Mobile Writing Pad Mode (?writingpad=...)
   const writingPadTarget = params.get('writingpad');
   if (writingPadTarget) {
-    return <WritingPadSender targetPeerId={writingPadTarget} />;
+    return (
+      <Suspense fallback={<LoadingFallback />}>
+        <WritingPadSender targetPeerId={writingPadTarget} />
+      </Suspense>
+    );
   }
 
   const [user, setUser] = useState<TeacherProfile | null>(() => getSavedUser());
@@ -87,27 +113,31 @@ export function App() {
 
   if (activeBoard) {
     return (
-      <SmartBoardPanel
-        board={activeBoard}
-        onUpdateBoard={handleUpdateBoard}
-        onSaveRecording={handleSaveRecording}
-        onBack={() => setActiveBoardId(null)}
-      />
+      <Suspense fallback={<LoadingFallback />}>
+        <SmartBoardPanel
+          board={activeBoard}
+          onUpdateBoard={handleUpdateBoard}
+          onSaveRecording={handleSaveRecording}
+          onBack={() => setActiveBoardId(null)}
+        />
+      </Suspense>
     );
   }
 
   return (
-    <Dashboard
-      user={user}
-      boards={boards}
-      recordings={recordings}
-      onOpenBoard={setActiveBoardId}
-      onCreateBoard={handleCreateBoard}
-      onDuplicateBoard={handleDuplicateBoard}
-      onDeleteBoard={handleDeleteBoard}
-      onUpgradePlan={handleUpgradePlan}
-      onLogout={handleLogout}
-    />
+    <Suspense fallback={<LoadingFallback />}>
+      <Dashboard
+        user={user}
+        boards={boards}
+        recordings={recordings}
+        onOpenBoard={setActiveBoardId}
+        onCreateBoard={handleCreateBoard}
+        onDuplicateBoard={handleDuplicateBoard}
+        onDeleteBoard={handleDeleteBoard}
+        onUpgradePlan={handleUpgradePlan}
+        onLogout={handleLogout}
+      />
+    </Suspense>
   );
 }
 
